@@ -47,7 +47,8 @@ from mac2nix.models.application import BrewFormula, InstalledApp
 from mac2nix.models.files import DotfileEntry, FontEntry
 from mac2nix.models.preferences import PreferencesDomain, PreferenceValue
 from mac2nix.models.services import LaunchAgentEntry, LaunchAgentSource, ShellConfig
-from mac2nix.scanners._utils import SENSITIVE_KEY_PATTERNS
+from mac2nix.scanners._fish import redact_fish_source
+from mac2nix.scanners._utils import REDACTED, contains_sensitive_pattern, holds_secret
 
 
 class ClassificationTier(IntEnum):
@@ -93,41 +94,6 @@ _ALF_KEY_ALIASES: dict[str, str] = {
 }
 
 
-# Mirrors ephemeral_filter.py's camelCase/non-alnum tokenizer, duplicated locally so this
-# module's only dependency on ephemeral_filter stays its public is_ephemeral() API.
-_CAMEL_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z0-9]+")
-_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
-
-# Bare-word complement to SENSITIVE_KEY_PATTERNS' underscore-delimited substrings: catches
-# the same concepts split across camelCase boundaries or plain-text delimiters instead of
-# underscores (e.g. "authToken=...", "Authorization: Bearer ..."). "key" is deliberately
-# excluded -- unlike the other words here, it's an overloaded, common word in identifiers
-# that have nothing to do with secrets (sort key, primary key, hot key, dictionary key,
-# "SomeUnknownKey" as a generic placeholder name, a preference literally named "Key"), and
-# no tokenization heuristic reliably separates "ApiKey" from "PrimaryKey" or "SortKey".
-# SENSITIVE_KEY_PATTERNS' underscore-anchored "_KEY" already covers the safe SNAKE_CASE
-# form. Bare high-entropy secrets with no accompanying keyword at all are not detectable by
-# any keyword list and are out of scope here.
-_SENSITIVE_TOKENS: frozenset[str] = frozenset(
-    {"token", "secret", "password", "credential", "auth", "passphrase", "bearer"}
-)
-
-
-def _tokenize(text: str) -> list[str]:
-    tokens: list[str] = []
-    for segment in _NON_ALNUM_RE.split(text):
-        if segment:
-            tokens.extend(match.lower() for match in _CAMEL_TOKEN_RE.findall(segment))
-    return tokens
-
-
-def _contains_sensitive_pattern(text: str) -> bool:
-    upper = text.upper()
-    if any(pattern in upper for pattern in SENSITIVE_KEY_PATTERNS):
-        return True
-    return any(token in _SENSITIVE_TOKENS for token in _tokenize(text))
-
-
 def _value_contains_sensitive_pattern(value: Any) -> bool:
     """Recursively check a (possibly nested) preference value for a sensitive pattern.
 
@@ -136,9 +102,9 @@ def _value_contains_sensitive_pattern(value: Any) -> bool:
     those entirely.
     """
     if isinstance(value, str):
-        return _contains_sensitive_pattern(value)
+        return contains_sensitive_pattern(value)
     if isinstance(value, dict):
-        return any(_contains_sensitive_pattern(k) or _value_contains_sensitive_pattern(v) for k, v in value.items())
+        return any(contains_sensitive_pattern(k) or _value_contains_sensitive_pattern(v) for k, v in value.items())
     if isinstance(value, list):
         return any(_value_contains_sensitive_pattern(item) for item in value)
     return False
@@ -154,12 +120,20 @@ def _redact_sensitive_dict_entries(entries: dict[str, str]) -> tuple[dict[str, s
     redacted_any = False
     result: dict[str, str] = {}
     for key, value in entries.items():
-        if _contains_sensitive_pattern(key) or _contains_sensitive_pattern(value):
-            result[key] = "***REDACTED***"
+        if contains_sensitive_pattern(key) or contains_sensitive_pattern(value):
+            result[key] = REDACTED
             redacted_any = True
         else:
             result[key] = value
     return result, redacted_any
+
+
+def _redact_fish_entries(entries: dict[str, str]) -> tuple[dict[str, str], bool]:
+    """Fish aliases/env vars: a sensitive name hides its value; otherwise only secret-shaped parts of it go."""
+    result = {
+        key: REDACTED if holds_secret(key, value) else redact_fish_source(value) for key, value in entries.items()
+    }
+    return result, result != entries
 
 
 def _redact_sensitive_list_entries(entries: list[str]) -> tuple[list[str], bool]:
@@ -167,8 +141,8 @@ def _redact_sensitive_list_entries(entries: list[str]) -> tuple[list[str], bool]
     redacted_any = False
     result: list[str] = []
     for entry in entries:
-        if _contains_sensitive_pattern(entry):
-            result.append("***REDACTED***")
+        if contains_sensitive_pattern(entry):
+            result.append(REDACTED)
             redacted_any = True
         else:
             result.append(entry)
@@ -194,21 +168,21 @@ def _classify_preference_precheck(
     domain: PreferencesDomain, key: str, value: PreferenceValue
 ) -> ClassificationResult | None:
     """SEC-1/SEC-3 gating checks plus ephemeral-noise filtering, run before any tier routing."""
-    if _contains_sensitive_pattern(key) or _value_contains_sensitive_pattern(value):
+    if contains_sensitive_pattern(key) or _value_contains_sensitive_pattern(value):
         # The key name itself is redacted in `destination` (not just `value`)
         # -- a secret is sometimes embedded in the key rather than the value
         # (e.g. a literal API key used as a dict key), and `destination` is
         # what generators surface into real, on-disk output.
         return ClassificationResult(
             tier=ClassificationTier.MANUAL_REPORT,
-            destination=f"[sensitive] manual report: key '***REDACTED***' in domain '{domain.domain_name}' "
+            destination=f"[sensitive] manual report: key '{REDACTED}' in domain '{domain.domain_name}' "
             "matches a sensitive pattern",
             metadata={
                 "potentially_sensitive": True,
                 "reason": "key or value matches a sensitive pattern",
                 "domain": domain.domain_name,
                 "key": key,
-                "value": "***REDACTED***",
+                "value": REDACTED,
             },
         )
 
@@ -570,6 +544,58 @@ def classify_network_setting(field_name: str, value: Any) -> ClassificationResul
     )
 
 
+FISH_FUNCTIONS_DESTINATION = 'environment.etc."fish/functions"'
+FISH_CONFIG_DESTINATION = 'environment.etc."fish/mac2nix.fish"'
+
+
+def _classify_shell_sources(config: ShellConfig) -> list[ClassificationResult]:
+    """Captured fish config and function source (native); conf.d snippet and sourced file names (manual report)."""
+    results: list[ClassificationResult] = []
+    if config.config_source:
+        source = redact_fish_source(config.config_source)
+        source_metadata: dict[str, Any] = {"config_source": source}
+        if source != config.config_source:
+            source_metadata["potentially_sensitive_entries_redacted"] = True
+        results.append(
+            ClassificationResult(
+                tier=ClassificationTier.NATIVE,
+                destination=FISH_CONFIG_DESTINATION,
+                nix_path=FISH_CONFIG_DESTINATION,
+                metadata=source_metadata,
+            )
+        )
+    if config.function_bodies:
+        bodies = {name: redact_fish_source(body) for name, body in config.function_bodies.items()}
+        metadata: dict[str, Any] = {"function_bodies": bodies}
+        if bodies != config.function_bodies:
+            metadata["potentially_sensitive_entries_redacted"] = True
+        results.append(
+            ClassificationResult(
+                tier=ClassificationTier.NATIVE,
+                destination=FISH_FUNCTIONS_DESTINATION,
+                nix_path=FISH_FUNCTIONS_DESTINATION,
+                metadata=metadata,
+            )
+        )
+    if config.conf_d_files:
+        results.append(
+            ClassificationResult(
+                tier=ClassificationTier.MANUAL_REPORT,
+                destination="manual report: shell conf.d snippets are not captured",
+                metadata={"conf_d_files": [path.name for path in config.conf_d_files]},
+            )
+        )
+    if config.sourced_files:
+        results.append(
+            ClassificationResult(
+                tier=ClassificationTier.MANUAL_REPORT,
+                destination="manual report: files sourced by the shell config are not carried over",
+                metadata={"sourced_files": [str(path) for path in config.sourced_files]},
+            )
+        )
+    return results
+
+
 def classify_shell_setting(config: ShellConfig) -> list[ClassificationResult]:
     """Classify a scanned shell configuration: program enablement, environment
     state (aliases/env vars/PATH), and any framework or dynamically-generated
@@ -603,9 +629,13 @@ def classify_shell_setting(config: ShellConfig) -> list[ClassificationResult]:
         destination = ENVIRONMENT_MAP[field_name]
         metadata: dict[str, Any]
         if field_name == "path_components":
-            metadata = {field_name: field_value}
+            redacted_paths = [redact_fish_source(entry) for entry in field_value]
+            metadata = {field_name: redacted_paths}
+            if redacted_paths != field_value:
+                metadata["potentially_sensitive_entries_redacted"] = True
         else:
-            redacted_value, redacted_any = _redact_sensitive_dict_entries(field_value)
+            redact = _redact_fish_entries if config.shell_type == "fish" else _redact_sensitive_dict_entries
+            redacted_value, redacted_any = redact(field_value)
             metadata = {field_name: redacted_value}
             if redacted_any:
                 metadata["potentially_sensitive_entries_redacted"] = True
@@ -617,6 +647,8 @@ def classify_shell_setting(config: ShellConfig) -> list[ClassificationResult]:
                 metadata=metadata,
             )
         )
+
+    results.extend(_classify_shell_sources(config))
 
     if config.frameworks:
         results.append(

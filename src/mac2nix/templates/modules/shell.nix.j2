@@ -1,0 +1,19 @@
+{ lib, pkgs, ... }:
+
+{
+  programs.fish.enable = lib.mkDefault true;
+  environment.shells = [ pkgs.fish ];
+  # Homebrew is loaded by shellInit instead, before mac2nix.fish.
+  nix-homebrew.enableFishIntegration = lib.mkDefault false;
+  programs.fish.shellInit = << shell_init|nix_str >>;
+  environment.etc."fish/mac2nix.fish".text = << mac2nix_fish|nix_str >>;
+<% for function in functions %>
+  environment.etc.<< function.path|nix_str >>.text = << function.source|nix_str >>;
+<% endfor %>
+<% for comment in not_ported %>
+  # not ported: << comment|nix_comment >>
+<% endfor %>
+<% for comment in not_automated %>
+  # not automated: << comment|nix_comment >>
+<% endfor %>
+}

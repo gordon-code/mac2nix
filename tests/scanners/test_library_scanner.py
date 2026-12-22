@@ -7,10 +7,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from mac2nix.models.files import ConfigFileType, LibraryResult
-from mac2nix.scanners._utils import redact_sensitive_keys
+from mac2nix.scanners._utils import SENSITIVE_VALUE_RE, redact_sensitive_keys
 from mac2nix.scanners.library_scanner import (
     _COVERED_DIRS,
-    _SENSITIVE_VALUE_RE,
     _TRANSIENT_DIRS,
     LibraryScanner,
 )
@@ -1050,8 +1049,24 @@ class TestClassifyFileEdgeCases:
         assert "8080" in entry.text_content
 
 
+def test_words_that_only_shell_names_treat_as_secret_survive_in_plists() -> None:
+    data = {
+        "last_session_id": 4,
+        "show_passed_tests": True,
+        "OLD_PWD": "/tmp",
+        "x_private": 1,
+        "eu_cookie": 1,
+        "a_pw": 1,
+    }
+    expected = dict(data)
+
+    redact_sensitive_keys(data)
+
+    assert data == expected
+
+
 class TestSensitiveValueRedaction:
-    """Test _SENSITIVE_VALUE_RE directly — no file I/O."""
+    """Test SENSITIVE_VALUE_RE directly — no file I/O."""
 
     @pytest.mark.parametrize(
         ("line", "secret"),
@@ -1078,11 +1093,15 @@ class TestSensitiveValueRedaction:
             # Indented (YAML)
             ("  password: secret123", "secret123"),
             ("  db_password: xxx", "xxx"),
+            ("deploy_private = xxx", "xxx"),
+            ("login-cookie: xxx", "xxx"),
+            ("web.session = xxx", "xxx"),
+            ("api_bearer: xxx", "xxx"),
         ],
         ids=lambda v: v[:25] if isinstance(v, str) else v,
     )
     def test_redacts_sensitive_values(self, line: str, secret: str) -> None:
-        result = _SENSITIVE_VALUE_RE.sub(r"\1***REDACTED***", line)
+        result = SENSITIVE_VALUE_RE.sub(r"\1***REDACTED***", line)
         assert secret not in result
         assert "***REDACTED***" in result
 
@@ -1098,11 +1117,14 @@ class TestSensitiveValueRedaction:
             ("host = localhost", "localhost"),
             ("port = 8080", "8080"),
             ("name = Alice", "Alice"),
+            ("private = yes", "yes"),
+            ("session = main", "main"),
+            ("cookies_enabled = 1", "1"),
         ],
         ids=lambda v: v[:25] if isinstance(v, str) else v,
     )
     def test_preserves_non_sensitive_values(self, line: str, preserved_value: str) -> None:
-        result = _SENSITIVE_VALUE_RE.sub(r"\1***REDACTED***", line)
+        result = SENSITIVE_VALUE_RE.sub(r"\1***REDACTED***", line)
         assert result == line
         assert preserved_value in result
 

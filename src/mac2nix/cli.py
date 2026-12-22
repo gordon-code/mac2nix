@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import click
+from pydantic import ValidationError
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.spinner import Spinner
@@ -385,9 +386,16 @@ def add_host_cmd(output_dir: Path, hostname: str, username: str, system: str, op
     )
 
 
-# Extend this tuple (never restructure) as each domain generator lands --
-# Task 7 (shell) adds "shell", then Task 6 (homebrew) adds "homebrew".
-_ALLOWED_DOMAINS = ("preferences",)
+def _scan_file_problem(exc: Exception) -> str:
+    """Why a scan file could not be loaded, without the rejected values: a scan can hold secrets."""
+    if isinstance(exc, ValidationError):
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
+        return "; ".join(f"{'.'.join(map(str, error['loc'])) or 'file'}: {error['msg']}" for error in errors)
+    return str(exc)
+
+
+# One entry per domain generator.
+_ALLOWED_DOMAINS = ("preferences", "shell")
 
 
 def _check_scaffolded_framework(output_dir: Path) -> None:
@@ -433,7 +441,7 @@ def _check_host_registered(output_dir: Path, hostname: str) -> None:
 )
 @click.option(
     "--domains",
-    default="preferences",
+    default="preferences,shell",
     show_default=True,
     help=f"Comma-separated domains to generate. Allowed: {', '.join(_ALLOWED_DOMAINS)}.",
 )
@@ -458,7 +466,7 @@ def generate(output_dir: Path, hostname: str, scan_file: Path | None, domains: s
         try:
             system_state = SystemState.from_json(scan_file)
         except Exception as exc:
-            raise click.ClickException(f"Failed to load scan file: {exc}") from exc
+            raise click.ClickException(f"Failed to load scan file: {_scan_file_problem(exc)}") from exc
     else:
         try:
             system_state = asyncio.run(run_scan())
@@ -474,6 +482,12 @@ def generate(output_dir: Path, hostname: str, scan_file: Path | None, domains: s
 
     if result.ran:
         click.echo(f"Generated: {', '.join(sorted(result.ran))}")
+    if result.shell is not None:
+        dependent = f" and {result.shell.dependent} that depended on one" if result.shell.dependent else ""
+        click.echo(
+            f"Shell: ported {result.shell.ported_functions} function(s), withheld {result.shell.withheld} "
+            f"sensitive item(s){dependent}. Review shell.nix before committing or pushing it."
+        )
     for domain, reason in sorted(result.skipped.items()):
         click.echo(f"Skipped {domain}: {reason}")
     if result.unrecognized:
@@ -517,7 +531,7 @@ def validate(  # noqa: PLR0913
     try:
         source_state = SystemState.from_json(scan_file)
     except Exception as exc:
-        raise click.ClickException(f"Failed to load scan file: {exc}") from exc
+        raise click.ClickException(f"Failed to load scan file: {_scan_file_problem(exc)}") from exc
 
     async def _run() -> None:
         async with TartVMManager(base_vm, vm_user, vm_password) as vm:

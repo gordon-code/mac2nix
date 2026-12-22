@@ -58,6 +58,10 @@ class ShellConfig(BaseModel):
     path_components: list[str] = []
     aliases: dict[str, str] = {}
     functions: list[str] = []
+    function_bodies: dict[str, str] = {}  # fish source of each function, redacted; keyed by name
+    functions_unreadable: bool = False  # the fish functions directory exists but could not be listed
+    # fish config.fish text, redacted; None when there is none (`rc_files` is empty) or it could not be read
+    config_source: str | None = None
     env_vars: dict[str, str] = {}
     conf_d_files: list[Path] = []
     completion_files: list[Path] = []

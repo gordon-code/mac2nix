@@ -2,10 +2,8 @@
 regenerates a host's configuration.nix generated-imports section from
 actual on-disk file existence.
 
-Scoped to the `preferences` domain in this PR. Tasks 7 (shell) and 6
-(homebrew) each extend this module with one more sibling `if` block and one
-more `(domain, filename, import_line)` triple -- never restructuring the
-mechanism.
+Each domain is one sibling `if` block plus one `(domain, filename, import_line)`
+triple in `_GENERATED_IMPORT_FILES`.
 """
 
 from __future__ import annotations
@@ -18,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from mac2nix.generators.preferences import WallpaperAsset, generate_preferences
+from mac2nix.generators.shell import GenerateShellResult, generate_shell, unsupported_shell_reason
 from mac2nix.models.system_state import SystemState
 
 logger = logging.getLogger(__name__)
@@ -38,15 +37,15 @@ class GenerateResult:
     `unrecognized` is always empty for a CLI-originated call (the CLI's own
     `_ALLOWED_DOMAINS` membership check rejects those first) -- it exists
     for callers that invoke `generate_all()` directly, bypassing the CLI.
-    `homebrew_audit_manifest` is always `None` in this PR; Task 6's PR is
-    what first populates it -- the field exists from day one so that PR only
-    has to populate it, not add it.
+    `homebrew_audit_manifest` is always `None` until the homebrew domain
+    populates it. `shell` carries the shell generator's counts when it ran.
     """
 
     ran: set[str]
     skipped: dict[str, str]
     unrecognized: frozenset[str]
     homebrew_audit_manifest: list[dict[str, Any]] | None
+    shell: GenerateShellResult | None = None
 
 
 _META_FILENAME = ".mac2nix-meta.json"
@@ -57,11 +56,9 @@ _GENERATE_END = "# MAC2NIX:GENERATE:END"
 # (domain, filename, import_line) triples -- `domain` is this module's single
 # source of truth for "which domains actually run" (drives both the
 # unrecognized-domain check and the on-disk import regeneration below).
-# Extended by Task 7 (adds ("shell", "shell.nix", "./shell.nix")) and Task 6
-# (adds ("homebrew", "homebrew-packages.nix", "./homebrew-packages.nix")),
-# never restructured.
 _GENERATED_IMPORT_FILES: list[tuple[str, str, str]] = [
     ("preferences", "preferences.nix", "./preferences.nix"),
+    ("shell", "shell.nix", "./shell.nix"),
 ]
 
 
@@ -218,9 +215,41 @@ def generate_all(system_state: SystemState, output_dir: Path, hostname: str, dom
         else:
             skipped["preferences"] = "not scanned"
 
+    shell_result: GenerateShellResult | None = None
+    if "shell" in domains:
+        shell = system_state.shell
+        if shell is None:
+            skipped["shell"] = "not scanned"
+        elif shell.shell_type != "fish":
+            skipped["shell"] = unsupported_shell_reason(shell.shell_type)
+        elif "config_source" not in shell.model_fields_set:
+            skipped["shell"] = "this scan predates fish source capture; run `mac2nix scan` again"
+        elif not (
+            shell.rc_files
+            or shell.config_source
+            or shell.functions
+            or shell.function_bodies
+            or shell.functions_unreadable
+            or shell.conf_d_files
+            or any(framework.name != "starship" for framework in shell.frameworks)  # works with any shell
+        ):
+            skipped["shell"] = "no fish configuration was found in the scan"
+        else:
+            shell_result = generate_shell(shell)
+            (host_dir / "shell.nix").write_text(shell_result.rendered)
+            ran.add("shell")
+        if "shell" in skipped and (host_dir / "shell.nix").exists():
+            skipped["shell"] += "; the shell.nix from an earlier run is still imported"
+
     known_domains = {domain for domain, _filename, _import_line in _GENERATED_IMPORT_FILES}
     unrecognized = domains - known_domains
 
     _regenerate_host_imports(output_dir, hostname)
 
-    return GenerateResult(ran=ran, skipped=skipped, unrecognized=frozenset(unrecognized), homebrew_audit_manifest=None)
+    return GenerateResult(
+        ran=ran,
+        skipped=skipped,
+        unrecognized=frozenset(unrecognized),
+        homebrew_audit_manifest=None,
+        shell=shell_result,
+    )
