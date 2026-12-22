@@ -18,9 +18,9 @@ your login shell.
 - `nix-homebrew.enableFishIntegration` defaults to false: it would load Homebrew after your config,
   in interactive shells only.
 - Anything that looked like a secret is replaced in `mac2nix.fish` by a `# mac2nix: ... withheld`
-  comment, together with the code that depended on it: a line, a function, a whole block, or the rest
-  of the file when the part left out could have ended it early (`exit`, `return`, `exec`). Set those
-  values yourself.
+  comment, together with the code that depended on it: a line, a function, the statement around it, or
+  the rest of the file when the part left out could have ended it early (`exit`, `return`, `exec`). Set
+  those values yourself.
 - It only runs for a fish scan. A zsh or bash scan, a scan without the fish source in it, or one that
   found no fish configuration is skipped and `generate` says so; scan again. A `shell.nix` from an
   earlier run stays imported.
@@ -57,14 +57,17 @@ grep -nEi 'token|secret|passw|bearer|authorization|credential|api[_-]?key|pwd|se
 Then read the whole file. Check:
 
 - Every `not ported` and `not automated` comment: each is something you must handle yourself.
-  `[not captured]` means the scan saw it but could not read it, for example a file over 256 KiB or a
-  `functions` directory without read permission.
+  `[not captured]` means the scan saw it but did not keep its source: a file over 256 KiB, a `functions`
+  directory without read permission, or a function that a sourced file defines only under a condition.
 - Every `# mac2nix: ... withheld` comment: supply the value another way (for example from your password
   manager at shell start). `(sensitive)` marks the secret itself, `(depends on a withheld part)` code that
   used it and went with it; put that back once the value is available. A function that only reads a withheld
   variable stays, though calls to it in `config.fish` after that variable are withheld: check what it does
-  when the variable is empty, above all with paths (`rm -rf "$dir"/*`). Code in sourced files, `conf.d`,
-  event handlers and commands built at run time (`$cmd`) is not checked for such dependencies.
+  when the variable is empty, above all with paths (`rm -rf "$dir"/*`). Dependencies are found
+  by the names of functions, aliases and variables. Not checked: sourced files, `conf.d`, event handlers,
+  `complete` conditions, commands built at run time (`$cmd`), and effects other than names: a directory a
+  withheld command changed to, a file it wrote, or an exported variable that a tool reads by itself
+  (`DOCKER_HOST`).
 - `source` and `.` lines, and paths built from `(status filename)` or `(status dirname)`:
   `mac2nix.fish` is read from `/etc/fish`, so those paths no longer point into `~/.config/fish`, and
   sourced files are not carried over, apart from their functions. The comments list only sourced files
@@ -97,8 +100,8 @@ Then read the whole file. Check:
   The reverse also happens, so expect some missing values. These parts of a name hide any literal value,
   also a harmless one: `token`, `secret`, `password`, `passwd`, `pswd`, `passphrase`, `passcode`, `credential`,
   `auth` and `apikey` anywhere; `key` and `pass` at the end of a word (`SORT_KEY`, but not `KEYMAP`); the words
-  `cred`, `creds`, `bearer`, `jwt` and `pw`; and `PWD` or `PAT` as the last word of a longer name that is not all lower
-  case (`MYSQL_PWD`).
+  `cred`, `creds`, `bearer`, `jwt` and `pw`; and `PWD` or `PAT` as the last word of a longer name that is not
+  all lower case (`MYSQL_PWD`). Everyday words such as `AUTHOR`, `HOTKEY` and `BYPASS` are exempt.
 
 There are two ways to fix a problem, here and in every later gate. Repeat this gate after either:
 
