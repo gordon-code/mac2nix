@@ -12,9 +12,7 @@ from pathlib import Path
 
 from mac2nix.models.services import ShellConfig, ShellFramework
 from mac2nix.scanners._fish import (
-    REDACTED,
     Statement,
-    block_depth,
     function_blocks,
     function_header,
     normalize_text,
@@ -24,7 +22,7 @@ from mac2nix.scanners._fish import (
     statements,
     unquote,
 )
-from mac2nix.scanners._utils import SENSITIVE_VALUE_PREFIX_RE, is_sensitive_shell_name, run_command
+from mac2nix.scanners._utils import REDACTED, SENSITIVE_VALUE_PREFIX_RE, is_sensitive_shell_name, run_command
 from mac2nix.scanners.base import BaseScannerPlugin, register
 
 logger = logging.getLogger(__name__)
@@ -87,29 +85,21 @@ def _fish_value(text: str) -> str:
     return match[2] if match else text
 
 
-def _store_function(parsed: _ParsedShellData, name: str, source: str) -> None:
-    """Store redacted function source; never one whose block structure changed without a marker."""
-    redacted = redact_fish_source(source)
-    if REDACTED not in redacted and block_depth(redacted) != block_depth(source):
-        logger.warning("Fish function %s changed shape when redacted; its source was not captured", name)
-        return
-    parsed.function_bodies[name] = redacted
-
-
 def _capture_fish_functions(text: str, parsed: _ParsedShellData, *, sourced: bool) -> None:
     """Store the source of each `function ... end` block, keyed by function name.
 
-    A definition that depends on a condition gives way to an autoload file of the same name. In a *sourced*
-    file, which is not carried over, such a definition is left out: on its own it would lose its condition.
+    A definition that depends on a condition gives way to an autoload file of the same name, and so does any
+    in a *sourced* file, since whether that is sourced can depend on one. A sourced file is not carried over, so
+    a conditional definition in it is left out: on its own it would lose its condition.
     """
     text = normalize_text(text)
     blocks, unclosed = function_blocks(text)
     for block in blocks:
-        if not block.conditional:
+        if not (sourced or block.conditional):
             parsed.always_defined.add(block.name)
-        elif sourced or block.name in parsed.always_defined:
+        elif block.name in parsed.always_defined or (sourced and block.conditional):
             continue
-        _store_function(parsed, block.name, text[block.start : block.end])
+        parsed.function_bodies[block.name] = redact_fish_source(text[block.start : block.end])
     for name in unclosed:
         logger.warning("Fish function %s has no matching end; its source was not captured", name)
 
@@ -139,7 +129,7 @@ def _fish_export(statement: Statement, parsed: _ParsedShellData) -> None:
     if is_sensitive_shell_name(name):
         logger.debug("Skipping sensitive env var: %s", name)
         return
-    parsed.env_vars[name] = _fish_value(statement.text[statement.spans[first + 1][0] - statement.start :])
+    parsed.env_vars[name] = _fish_value(" ".join(statement.words[first + 1 :]))
 
 
 def _fish_add_path(statement: Statement, parsed: _ParsedShellData) -> None:

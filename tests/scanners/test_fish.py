@@ -12,7 +12,15 @@ from pathlib import Path
 import pytest
 
 from mac2nix.scanners import _fish
-from mac2nix.scanners._fish import block_depth, function_blocks, function_header, redact_fish_source
+from mac2nix.scanners._fish import (
+    block_depth,
+    command_words,
+    function_blocks,
+    function_header,
+    redact_fish_source,
+    source_pipelines,
+    tokenize,
+)
 from mac2nix.scanners._utils import REDACTED, SENSITIVE_VALUE_PREFIX_RE, is_sensitive_shell_name
 
 # Fake credential body, split so no source line is shaped like a real secret.
@@ -20,7 +28,10 @@ _SECRET = "hunter" + "2zz"
 _USERPASS = "me:" + _SECRET
 
 _FISH = shutil.which("fish")
-_requires_fish = pytest.mark.skipif(_FISH is None, reason="fish not on PATH")
+# CI installs fish for these tests; there they fail without it, so that they cannot go missing unnoticed.
+_requires_fish = pytest.mark.skipif(
+    _FISH is None and "GITHUB_ACTIONS" not in os.environ, reason="fish not on PATH (required in CI)"
+)
 
 
 def _fish_accepts(source: str, home: Path) -> bool:
@@ -327,6 +338,7 @@ _LEAKS = [
     "curl 'http://x?a&b' -u me:@@",
     'curl -X POST "http://x?a=1&b=2" -u me:@@',
     "psql postgres://u:@@@h/db",
+    "set -gx REDIS_URL redis://:@@@h:6379",
     "set -gx DATABASE_URL postgres://u:@@@h/db",
     "export API_TOKEN=@@",
     "export 'API_TOKEN=@@'",
@@ -393,6 +405,19 @@ _LEAKS = [
     "abbr -a --position anywhere mytoken @@",
     "npm config set //npm.corp/:_authToken @@",
     "npm config set //npm.corp/:_authToken=@@",
+    "setenv API_TOKEN @@",
+    "if true; setenv API_TOKEN '@@'; end",
+    "# password: (@@)",
+    'echo token"=@@"',
+    "docker login -u me -p @@ registry.example.com",
+    "docker login -p@@ -u me",
+    "sudo docker --config ~/.d login -up me -p '@@'",
+    "alias dl 'podman login -p @@ quay.io'",
+    "redis-cli -a @@ ping",
+    "redis-cli -h db -p 6380 -a '@@'",
+    "htpasswd -b ~/.htpasswd me @@",
+    "htpasswd -cb -B -C 10 ~/.htpasswd me @@",
+    "htpasswd -nb me @@ > x",
     "npm --global config set _authToken @@",
     "npm set _authToken @@",
     "git -C /x config github.token @@",
@@ -465,6 +490,9 @@ _TOKEN_SHAPES = {
     "google": "AI" + "za" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6",
     "huggingface": "hf" + "_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5",
     "digitalocean": "dop" + "_v1_" + "a1b2c3d4e5" * 4,
+    "vault": "hv" + "s." + "A1b2C3d4E5f6G7h8I9j0K1",
+    "discord-webhook": "discord" + ".com/api/" + "webhooks/" + "123456/A1b2C3d4E5f6",
+    "discordapp-webhook": "discordapp" + ".com/api/v10/" + "webhooks/" + "123456/A1b2C3d4E5f6",
     "webhook-secret": "wh" + "sec_" + "A1b2C3d4E5f6G7h8",
     "age": "AGE-SECRET" + "-KEY-" + "A1B2C3D4E5F6G7H8I9J0",
     "sendgrid": "S" + "G." + "A1b2C3d4E5f6G7h8" + "." + "I9j0K1l2M3n4O5p6",
@@ -552,6 +580,14 @@ _SURVIVORS = [
     "set -gx PASSTHROUGH 1",
     "set -gx PASSIVE_MODE on",
     "sudo -u bob ls",
+    "docker run -p 80:80 i",
+    "docker run -p 80:80 -u 1000:1000 i",
+    "podman run -p 80:80 i",
+    "docker login -u me --password-stdin",
+    "redis-cli -h db -p 6380 ping",
+    "htpasswd ~/.htpasswd me",
+    "htpasswd -c -C 10 ~/.htpasswd me",
+    "setenv PATH /usr/bin",
     "sudo -u bob docker run -u 1000:1000 i",
     'set -gx DOCKER_OPTS "--user 1000:1000"',
     "set -gx https_proxy http://proxy.corp:8080",
@@ -657,6 +693,35 @@ def test_text_that_does_not_settle_is_withheld_whole(monkeypatch: pytest.MonkeyP
     assert redact_fish_source("echo ok\n") == "echo ok\n"
 
 
+def test_a_value_that_starts_inside_quotes_keeps_the_closing_quote() -> None:
+    source = f'echo token"={_SECRET}"\necho b\n'
+
+    assert redact_fish_source(source) == f'echo token"={REDACTED}"\necho b\n'
+
+
+@pytest.mark.parametrize(
+    ("text", "pipelines"),
+    [
+        ("a | source", ["a | source"]),
+        ("a | b |\n source\necho c", ["a | b |\n source"]),
+        ("a | source | b | source; c | .", ["a | source | b | source", "c | ."]),
+        ("a | source | b", ["a | source"]),
+        ("source x; a | b; or source y", []),
+    ],
+)
+def test_source_pipelines(text: str, pipelines: list[str]) -> None:
+    assert source_pipelines(text) == pipelines
+
+
+def test_a_group_that_never_closes_does_not_hide_one_that_does() -> None:
+    commands, _comments = tokenize("echo {a {b c} d\necho e", 0, 22)
+
+    assert [command_words("echo {a {b c} d\necho e", command) for command in commands] == [
+        ["echo", "{a", "{b c}", "d"],
+        ["echo", "e"],
+    ]
+
+
 def test_redaction_normalises_line_endings() -> None:
     redacted = redact_fish_source("echo a\r\necho b\rset -gx API_TOKEN x\n")
 
@@ -674,42 +739,61 @@ def test_redaction_is_idempotent_on_arbitrary_fragments() -> None:
         assert redact_fish_source(once) == once, repr(source)
 
 
+# Work that grows with the square of the input takes far longer than this on `fill` sized text; work that
+# grows with the input takes a second or two, also on a busy machine.
+TIME_LIMIT = 20
+
+
+def fill(unit: str, before: str = "", after: str = "") -> str:
+    """*unit* repeated to twice the size of the largest config the scanner reads."""
+    return before + unit * (512 * 1024 // len(unit)) + after
+
+
 @pytest.mark.parametrize(
     "source",
     [
-        pytest.param("(" * 4000, id="open-parens"),
-        pytest.param("set" + " -x" * 30000, id="flags"),
-        pytest.param("\"'" * 40000, id="quotes"),
-        pytest.param("set token " + "(a " * 30000, id="nested-substitutions"),
-        pytest.param("token=" * 40000, id="assignments"),
-        pytest.param("echo a | read key | " * 20000, id="read-pipelines"),
-        pytest.param("echo a | read key | echo b |\n" * 20000, id="read-pipelines-by-line"),
-        pytest.param('"token":' * 20000, id="json-keys"),
-        pytest.param("eyJ" * 30000, id="jwt-prefixes"),
-        pytest.param("://a:" * 20000, id="userinfo-prefixes"),
-        pytest.param("bearer " * 20000, id="bearers"),
-        pytest.param("\\\n" * 100000, id="continuations"),
-        pytest.param("set -l x (a)\n" * 18000, id="many-lines"),
-        pytest.param("set token 'a\n" * 18000, id="unclosed-quotes"),
-        pytest.param("curl -u a:b;" * 20000, id="many-curl"),
-        pytest.param('"$(' * 30000, id="open-substitutions"),
-        pytest.param("token=a " * 30000, id="assignments-on-one-line"),
-        pytest.param("token=$a " * 30000, id="variable-assignments-on-one-line"),
-        pytest.param("# " + "token=$a " * 30000, id="variable-assignments-in-a-comment"),
-        pytest.param("token=(a) " * 20000, id="substitution-assignments"),
-        pytest.param("# " + "it's (a 'b) \"" * 15000, id="unbalanced-prose"),
-        pytest.param("# " + "# " * 40000, id="hashes"),
-        pytest.param("# " + "(" * 40000, id="open-parens-in-a-comment"),
-        pytest.param("curl -u $a " * 20000, id="curl-in-one-command"),
-        pytest.param("git config token $a " * 15000, id="setters-in-one-command"),
-        pytest.param("'" + "set -x a " * 20000 + "'", id="quoted-sets"),
-        pytest.param('echo "$(echo ' * 20 + "x" + ')"' * 20 + "\n" * 10, id="closed-nested-substitutions"),
+        pytest.param(fill("("), id="open-parens"),
+        pytest.param(fill(" -x", "set"), id="flags"),
+        pytest.param(fill("\"'"), id="quotes"),
+        pytest.param(fill("(a ", "set token "), id="nested-substitutions"),
+        pytest.param(fill("token="), id="assignments"),
+        pytest.param(fill("echo a | read key | "), id="read-pipelines"),
+        pytest.param(fill("echo a | read key | echo b |\n"), id="read-pipelines-by-line"),
+        pytest.param(fill('"token":'), id="json-keys"),
+        pytest.param(fill("eyJ"), id="jwt-prefixes"),
+        pytest.param(fill("://a:"), id="userinfo-prefixes"),
+        pytest.param(fill("bearer "), id="bearers"),
+        pytest.param(fill("\\\n"), id="continuations"),
+        pytest.param(fill("set -l x (a)\n"), id="many-lines"),
+        pytest.param(fill("set token 'a\n"), id="unclosed-quotes"),
+        pytest.param(fill("curl -u a:b;"), id="many-curl"),
+        pytest.param(fill('"$('), id="open-substitutions"),
+        pytest.param(fill("token=a "), id="assignments-on-one-line"),
+        pytest.param(fill("token=$a "), id="variable-assignments-on-one-line"),
+        pytest.param(fill("token=$a ", "# "), id="variable-assignments-in-a-comment"),
+        pytest.param(fill("token=(a) "), id="substitution-assignments"),
+        pytest.param(fill("it's (a 'b) \"", "# "), id="unbalanced-prose"),
+        pytest.param(fill("# ", "# "), id="hashes"),
+        pytest.param(fill("(", "# "), id="open-parens-in-a-comment"),
+        pytest.param(fill("curl -u $a "), id="curl-in-one-command"),
+        pytest.param(fill("git config token $a "), id="setters-in-one-command"),
+        pytest.param(fill("set -x a ", "'", "'"), id="quoted-sets"),
+        pytest.param('echo "$(echo ' * 20 + "x" + ')"' * 20, id="closed-nested-substitutions"),
+        pytest.param(fill("echo {a,b\n"), id="open-braces"),
+        pytest.param(fill("{a}{"), id="open-and-closed-braces"),
+        pytest.param(fill("echo {a,b ", "# "), id="open-braces-in-a-comment"),
     ],
 )
 def test_redaction_time_is_bounded_on_pathological_input(source: str) -> None:
     start = time.monotonic()
     redact_fish_source(source)
-    assert time.monotonic() - start < 5
+    assert time.monotonic() - start < TIME_LIMIT
+
+
+def test_source_pipelines_time_is_bounded_on_one_long_pipeline() -> None:
+    start = time.monotonic()
+    assert len(source_pipelines(fill(" | source", "x"))) == 1
+    assert time.monotonic() - start < TIME_LIMIT
 
 
 @_requires_fish

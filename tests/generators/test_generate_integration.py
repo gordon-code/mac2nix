@@ -264,10 +264,14 @@ def test_generated_shell_builds_and_the_built_fish_loads_it(tmp_path: Path) -> N
         )
         assert (parsed.returncode, parsed.stdout, parsed.stderr) == (0, "", ""), fish_file
 
+    # the init code as nix-darwin merged it, reading the built files instead of the installed ones
+    shell_init = json.loads(_nix(["eval", "--json", f"{config}.programs.fish.shellInit"], output_dir))
+    assert shell_init.count("/etc/fish/") == 2
+    assert "source /etc/fish/mac2nix.fish" in (etc_fish / "config.fish").read_text()
+
     script = "\n".join(
         [
-            f"set -g fish_function_path {etc_fish}/functions $fish_function_path",
-            f"source {etc_fish}/mac2nix.fish",
+            shell_init.replace("/etc/fish/", f"{etc_fish}/"),
             "echo EDITOR=$EDITOR",
             "echo DERIVED=$MAC2NIX_TEST_DERIVED",
             "echo GREETING=$MAC2NIX_TEST_GREETING",

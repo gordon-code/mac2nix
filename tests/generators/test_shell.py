@@ -20,7 +20,16 @@ from mac2nix.mappings.classifier import FISH_CONFIG_DESTINATION, ClassificationR
 from mac2nix.models.services import ShellConfig, ShellFramework
 from mac2nix.scanners._fish import normalize_text
 from mac2nix.scanners.shell import _MAX_SOURCE_BYTES
-from tests.scanners.test_fish import _CONTEXTS, _FISH, _LEAKS, _TOKEN_SHAPES, _fish_accepts, _requires_fish
+from tests.scanners.test_fish import (
+    _CONTEXTS,
+    _FISH,
+    _LEAKS,
+    _TOKEN_SHAPES,
+    TIME_LIMIT,
+    _fish_accepts,
+    _requires_fish,
+    fill,
+)
 from tests.scanners.test_shell import _scan_fish
 
 # Fake credential body, split so no source line is shaped like a real secret.
@@ -129,6 +138,23 @@ def _run_fish(script: str, home: Path, **env: str) -> subprocess.CompletedProces
     return subprocess.run([_FISH, "--no-config", "-c", script], capture_output=True, text=True, env=env, check=False)  # noqa: S603
 
 
+def test_shell_init_text() -> None:
+    lines = [line.strip() for line in _SHELL_INIT.splitlines()]
+
+    assert lines == [
+        "if not fish_is_root_user",
+        "if set -q HOMEBREW_PREFIX; and contains -- $HOMEBREW_PREFIX/bin $PATH",
+        "else if test -x /opt/homebrew/bin/brew",
+        "/opt/homebrew/bin/brew shellenv fish 2>/dev/null | source",
+        "else if test -x /usr/local/bin/brew",
+        "/usr/local/bin/brew shellenv fish 2>/dev/null | source",
+        "end",
+        "set -g fish_function_path $fish_function_path[1] /etc/fish/functions $fish_function_path[2..-1]",
+        "source /etc/fish/mac2nix.fish",
+        "end",
+    ]
+
+
 @_requires_fish
 class TestShellInit:
     """`_SHELL_INIT` under a real fish, with its fixed paths replaced by scratch ones and a stand-in `brew`."""
@@ -153,11 +179,6 @@ class TestShellInit:
         run = _run_fish(script, tmp_path)
         assert run.stderr == ""
         return run.stdout.replace(str(tmp_path), "").split()
-
-    def test_the_paths_replaced_here_are_the_ones_used(self) -> None:
-        assert "/opt/homebrew/bin/brew shellenv fish" in _SHELL_INIT
-        assert "/usr/local/bin/brew shellenv fish" in _SHELL_INIT
-        assert "source /etc/fish/mac2nix.fish" in _SHELL_INIT
 
     def test_the_config_finds_homebrew_tools_and_its_own_path_entries_stay_first(
         self, init: str, tmp_path: Path
@@ -238,6 +259,12 @@ class TestSections:
     def test_only_fish_is_ported(self, shell_type: str) -> None:
         with pytest.raises(ValueError, match=shell_type):
             generate_shell(ShellConfig(shell_type=shell_type, config_source="echo a\n"))
+
+    def test_control_characters_in_the_shell_name_are_not_repeated(self) -> None:
+        with pytest.raises(ValueError, match=r"is z\?\[31msh\?$") as raised:
+            generate_shell(ShellConfig(shell_type="z\x1b[31msh\n"))
+
+        assert str(raised.value).isprintable()
 
     @pytest.mark.nix
     def test_nothing_scanned_still_yields_a_valid_module(self, evaluate) -> None:
@@ -849,27 +876,15 @@ def test_adversarial_values_stay_inside_their_report_comment(value: str) -> None
     assert not any(line.startswith("INJECTED") for line in lines)
 
 
-@pytest.mark.parametrize(
-    "rhs",
-    [
-        "(a " * 5000,
-        "'" * 20000,
-        "$a[" * 5000,
-        '"$(' * 5000,
-        "a " * 20000,
-        "(" + "(a " * 3000,
-        "\\" * 20000,
-        'a"' * 10000,
-        "token=a " * 30000,
-    ],
-)
-def test_pathological_configs_render_quickly(rhs: str) -> None:
+@pytest.mark.parametrize("unit", ["(a ", "'", "$a[", '"$(', "a ", "\\", 'a"', "token=a "])
+def test_pathological_configs_render_quickly(unit: str) -> None:
+    rhs = fill(unit)
     config = _fish_config(config_source=f"set -gx V {rhs}\nset -gx API_TOKEN {_SECRET}\n", function_bodies={"f": rhs})
 
     start = time.monotonic()
     generate_shell(config)
 
-    assert time.monotonic() - start < 5
+    assert time.monotonic() - start < TIME_LIMIT
 
 
 @pytest.mark.parametrize(
@@ -886,10 +901,19 @@ def test_pathological_configs_render_quickly(rhs: str) -> None:
     ],
 )
 def test_many_withheld_parts_render_quickly(line: str) -> None:
-    config = _fish_config(config_source=(line + "\n") * 5000 + "echo end\n")
+    config = _fish_config(config_source=fill(line + "\n", after="echo end\n"))
 
     start = time.monotonic()
     result = generate_shell(config)
 
-    assert time.monotonic() - start < 5
+    assert time.monotonic() - start < TIME_LIMIT
     assert result.withheld >= 1
+
+
+def test_deeply_nested_blocks_are_split_quickly() -> None:
+    source = "{\n" * 150_000 + "}\n" * 150_000
+
+    start = time.monotonic()
+    assert len(shell_generator._pieces(source)) == 300_000
+
+    assert time.monotonic() - start < TIME_LIMIT

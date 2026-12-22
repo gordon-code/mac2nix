@@ -652,6 +652,16 @@ class TestFishFunctionBodies:
 
         assert result.function_bodies == {"f": body}
 
+    def test_a_function_file_wins_over_a_file_that_is_only_sourced_on_a_condition(self, tmp_path: Path) -> None:
+        extra = tmp_path / "extra.fish"
+        extra.write_text("function f\n  echo from-sourced\nend\nfunction g; echo from-sourced; end\n")
+        body = "function f\n  echo from-file\nend\n"
+        config = f"function g; echo from-config; end\nif false; source {extra}; end\n"
+
+        result = _scan_fish(tmp_path, config, {"f": body})
+
+        assert result.function_bodies == {"f": body, "g": "function g; echo from-config; end"}
+
     def test_a_conditional_definition_in_a_sourced_file_is_named_but_not_captured(self, tmp_path: Path) -> None:
         extra = tmp_path / "extra.fish"
         extra.write_text("if false\n  function f; end\nend\nfunction g; end\n")

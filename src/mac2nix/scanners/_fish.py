@@ -7,6 +7,7 @@ continuations. A quote or paren left open makes the last command run to the end 
 
 from __future__ import annotations
 
+import functools
 import posixpath
 import re
 from bisect import bisect_right
@@ -23,11 +24,10 @@ from mac2nix.scanners._utils import (
 Span = tuple[int, int]
 
 _MAX_DEPTH = 24
-_MAX_GROUP_DEPTH = 64
 _MAX_PASSES = 4
-_PIPING_OPS = frozenset({"|", "&&", "||"})
-_PREFIX = frozenset({"and", "or", "not", "!", "time", "command", "builtin", "env", "sudo", "exec"})
+JOINING_OPS = frozenset({"|", "&&", "||"})
 _DECORATORS = frozenset({"and", "or", "not", "!", "time"})
+_PREFIX = _DECORATORS | {"command", "builtin", "env", "sudo", "exec"}
 _BLOCK_PREFIX = _DECORATORS | {"command", "builtin", "if", "while", "begin", "else", "{"}
 _REDACT_PREFIX = _PREFIX | _BLOCK_PREFIX
 _OPENERS = frozenset({"if", "while", "for", "switch", "begin", "function"})
@@ -57,7 +57,6 @@ _LONG_OPTION = re.compile(r"--[A-Za-z][\w-]*")
 _ABBR_TAKES_VALUE = frozenset({"-p", "--position", "-r", "--regex", "-f", "--function", "-c", "--command"})
 # `name: value` / `name=value` anywhere in a word, quoted text or a comment (assignments, headers, JSON, URLs).
 _TEXT_KEY = re.compile(r"""(?<![\w$.-])-{0,2}(?P<n>[A-Za-z_][\w.-]*)[\\\0]*["']?[ \t]*+(?P<s>[:=])[ \t]*+""")
-_BLANK = re.compile(r"""[\s"'\\\0]*+""")
 # The value as it reads up to its first delimiter; a value that is only a variable ends there.
 _FIRST_VALUE = {
     ":": re.compile(r"""[\\\0]*["'](?P<q>[^"'\\\0]*+)|(?P<h>[^"'\\\0\n]++)"""),
@@ -72,6 +71,7 @@ _ANY = re.compile("")
 _USERINFO = re.compile(r"[^\s/:@]+:[^\s@]+@")  # name:password@host without a scheme
 _NAME_AND_PASSWORD = re.compile(r"\A(?!\d+:\d+\Z)[^\s:]+:(?!//).")
 _COOKIE_PAIR = re.compile("=")
+_HTPASSWD_FLAGS = re.compile(r"-[A-Za-z0-9]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,11 +106,14 @@ _CREDENTIAL_TOOLS = {
     "wget": _Tool("U", {"--user": _ANY}),
     "sshpass": _Tool("dfePp", {"-p": _ANY}),
     "mysql": _Tool("hPSDeup", {"-p": _ANY}, attached_only=True),  # `mysql -p DATABASE` prompts
+    "redis-cli": _Tool("hpsatnrdDiIuX", {"-a": _ANY}),
 }
+_CONTAINER_LOGIN = _Tool("pu", {"-p": _ANY})  # `docker login -p PASSWORD`, unlike `docker run -p PORTS`
 # Commands that store a value under a name, and the words that select that action.
 _SETTERS = {
     "git": ({"config"},),
     "aws": ({"configure"}, {"set"}),
+    "setenv": (),
     "npm": ({"set"},),
     "pnpm": ({"set"},),
     "yarn": ({"set"},),
@@ -173,12 +176,22 @@ def _skip_quote(text: str, i: int, end: int) -> int | None:
     return None
 
 
-def _group_end(text: str, i: int, end: int, *, prose: bool = False) -> int | None:
-    """Index after the `(` or `{` group whose opener precedes *i*, or None when it never closes."""
-    opener = text[i - 1]
+def _group_end(
+    text: str, i: int, end: int, *, prose: bool = False, ends: dict[int, int | None] | None = None
+) -> int | None:
+    """Index after the `(` or `{` group that opens at *i*, or None when it never closes.
+
+    The groups nested in it are entered in *ends* too, so that a caller who keeps it reads the text once.
+    """
+    ends = {} if ends is None else ends
+    if i in ends:
+        return ends[i]
+    opener = text[i]
     closer = ")" if opener == "(" else "}"
-    depth = 1
-    while i < end:
+    first = i
+    opened = [i]
+    i += 1
+    while i < end and opened:
         char = text[i]
         if char == "\\":
             i += 2
@@ -186,73 +199,83 @@ def _group_end(text: str, i: int, end: int, *, prose: bool = False) -> int | Non
         if char in "'\"":
             skipped = _skip_quote(text, i, end)
             if skipped is None:
-                return None
+                break
             i = skipped
             continue
         if char == "#" and text[i - 1] in " \t\n;(" and not prose:
             newline = text.find("\n", i, end)
             i = end if newline < 0 else newline
             continue
-        depth += (char == opener) - (char == closer)
         i += 1
-        if depth == 0:
-            return i
-        if depth > _MAX_GROUP_DEPTH:  # keeps a run of unmatched openers linear
-            return None
-    return None
+        if char == opener:
+            opened.append(i - 1)
+        elif char == closer:
+            ends[opened.pop()] = i
+    ends.update(dict.fromkeys(opened))
+    return ends[first]
 
 
 def _double_quoted_subs(text: str, start: int, end: int, subs: list[Span]) -> None:
     """Record the `$(...)` substitutions inside the double-quoted string text[start:end]."""
     i = text.find("$(", start, end)
     while i >= 0:
-        group = _group_end(text, i + 2, end)
+        group = _group_end(text, i + 1, end)
         if group is None:
             return
         subs.append((i + 2, group - 1))
         i = text.find("$(", group, end)
 
 
-def _skip_enclosed(text: str, i: int, end: int, command: Command, *, prose: bool) -> int | None:
-    """Record the quoted part or `(...)` that opens at *i*, and return the index after it, None if it stays open."""
-    if text[i] == "(":
-        after = _group_end(text, i + 1, end, prose=prose)
-        found = command.subs
-    else:
-        after = _skip_quote(text, i, end)
-        found = command.quotes
-        if after is not None and text[i] == '"':
-            _double_quoted_subs(text, i, after, command.subs)
-    if after is not None:
-        found.append((i + 1, after - 1))
-    return after
+class _Words:
+    """Reads the words of text[:end], remembering where its groups end."""
 
+    def __init__(self, text: str, end: int, *, prose: bool) -> None:
+        self.text, self.end, self.prose = text, end, prose
+        self.group_ends: dict[int, int | None] = {}
 
-def _scan_word(text: str, start: int, end: int, command: Command, *, prose: bool) -> tuple[int, bool]:
-    """End of the word at *start* and whether a quote or paren is left open; in prose neither can be."""
-    i = brace_end = start
-    while i < end:
-        char = text[i]
-        if char == "\\":
-            i += 2  # a backslash-newline inside a word joins its two halves
-        elif prose and char == "'" and _CONTRACTION.fullmatch(text, start, i + 2):
-            i += 1
-        elif char in "'\"(":
-            after = _skip_enclosed(text, i, end, command, prose=prose)
-            if after is None and not prose:
-                return end, True
-            i = after or i + 1
-        elif char == "{":
-            if i >= brace_end:
-                brace_end = _group_end(text, i + 1, end, prose=prose) or i
-            i += 1
-        elif i >= brace_end and (
-            char in " \t\n;|" or (char == "&" and text[i - 1] not in "<>" and text[i + 1 : i + 2] != ">")
-        ):
-            return i, False
+    def group_end(self, i: int) -> int | None:
+        return _group_end(self.text, i, self.end, prose=self.prose, ends=self.group_ends)
+
+    def skip_enclosed(self, i: int, command: Command) -> int | None:
+        """Record the quoted part or `(...)` that opens at *i*, and return the index after it, None if it stays open."""
+        if self.text[i] == "(":
+            after = self.group_end(i)
+            found = command.subs
         else:
-            i += 1
-    return min(i, end), False
+            after = _skip_quote(self.text, i, self.end)
+            found = command.quotes
+            if after is not None and self.text[i] == '"':
+                _double_quoted_subs(self.text, i, after, command.subs)
+        if after is not None:
+            found.append((i + 1, after - 1))
+        return after
+
+    def scan(self, start: int, command: Command) -> tuple[int, bool]:
+        """End of the word at *start* and whether a quote or paren is left open; in prose neither can be."""
+        text, end = self.text, self.end
+        i = brace_end = start
+        while i < end:
+            char = text[i]
+            if char == "\\":
+                i += 2  # a backslash-newline inside a word joins its two halves
+            elif self.prose and char == "'" and _CONTRACTION.fullmatch(text, start, i + 2):
+                i += 1
+            elif char in "'\"(":
+                after = self.skip_enclosed(i, command)
+                if after is None and not self.prose:
+                    return end, True
+                i = after or i + 1
+            elif char == "{":
+                if i >= brace_end:
+                    brace_end = self.group_end(i) or i
+                i += 1
+            elif i >= brace_end and (
+                char in " \t\n;|" or (char == "&" and text[i - 1] not in "<>" and text[i + 1 : i + 2] != ">")
+            ):
+                return i, False
+            else:
+                i += 1
+        return min(i, end), False
 
 
 def tokenize(text: str, start: int, end: int, *, prose: bool = False) -> tuple[list[Command], list[Span]]:
@@ -263,6 +286,7 @@ def tokenize(text: str, start: int, end: int, *, prose: bool = False) -> tuple[l
     """
     commands: list[Command] = []
     comments: list[Span] = []
+    scanner = _Words(text, end, prose=prose)
     current = Command()
     previous_op = ""
     continued = comment_continues = False  # after a backslash-newline, a comment line does not end the command
@@ -280,7 +304,7 @@ def tokenize(text: str, start: int, end: int, *, prose: bool = False) -> tuple[l
             i = comments[-1][1]
             comment_continues = continued
         elif char in ";\n|#" or (char == "&" and text[i + 1 : i + 2] != ">"):
-            if char == "\n" and (comment_continues or (not current.words and previous_op in _PIPING_OPS)):
+            if char == "\n" and (comment_continues or (not current.words and previous_op in JOINING_OPS)):
                 i += 1
                 continued = comment_continues = False
                 continue
@@ -295,7 +319,7 @@ def tokenize(text: str, start: int, end: int, *, prose: bool = False) -> tuple[l
                 previous_op = op
         else:
             at_head = not current.words and (i + 1 >= end or text[i + 1] in " \t\n") and char == "{"
-            word_end, unclosed = (i + 1, False) if at_head else _scan_word(text, i, end, current, prose=prose)
+            word_end, unclosed = (i + 1, False) if at_head else scanner.scan(i, current)
             current.words.append((i, word_end))
             i = word_end
             continued = comment_continues = False
@@ -311,6 +335,7 @@ def command_words(text: str, command: Command) -> list[str]:
     return [text[a:b] for a, b in command.words]
 
 
+@functools.lru_cache(maxsize=4096)
 def _plain(word: str) -> str:
     """Keyword form of a word: quotes removed, never a keyword when escaped."""
     word = word.replace("\\\n", "")
@@ -434,24 +459,23 @@ def function_blocks(text: str) -> tuple[list[FunctionBlock], list[str]]:
 class Statement:
     head: str
     words: list[str]
-    spans: list[Span]
     text: str
-    start: int
 
 
 def source_pipelines(text: str) -> list[str]:
-    """Source text of each top-level pipeline that ends in `source` (or `.`), e.g. `starship init fish | source`."""
-    found: list[str] = []
-    commands = tokenize(text, 0, len(text))[0]
-    for index, command in enumerate(commands):
+    """Source text of each top-level pipeline up to its last `source` (or `.`), e.g. `starship init fish | source`."""
+    ends: dict[int, int] = {}  # start of the pipeline to the end of that command
+    start = 0
+    previous_op = ""
+    for command in tokenize(text, 0, len(text))[0]:
         words = command_words(text, command)
         k = _skip(words, _PREFIX)
-        if index and commands[index - 1].op == "|" and k < len(words) and unquote(words[k]) in {"source", "."}:
-            first = index
-            while first and commands[first - 1].op == "|":
-                first -= 1
-            found.append(text[commands[first].words[0][0] : command.words[-1][1]])
-    return found
+        if previous_op != "|":
+            start = command.words[0][0]
+        elif k < len(words) and unquote(words[k]) in {"source", "."}:
+            ends[start] = command.words[-1][1]
+        previous_op = command.op
+    return [text[a:b] for a, b in ends.items()]
 
 
 def statements(text: str) -> list[Statement]:
@@ -461,9 +485,8 @@ def statements(text: str) -> list[Statement]:
         words = command_words(text, command)
         k = _skip(words, _PREFIX)
         if k < len(words):
-            start = command.words[k][0]
-            source = text[start : command.words[-1][1]]
-            result.append(Statement(unquote(words[k]), words[k + 1 :], command.words[k + 1 :], source, start))
+            source = text[command.words[k][0] : command.words[-1][1]]
+            result.append(Statement(unquote(words[k]), words[k + 1 :], source))
     return result
 
 
@@ -486,7 +509,7 @@ def _blank_subs(text: str, subs: list[Span]) -> str:
 def _is_safe_substitution(source: str, depth: int = 0) -> bool:
     """Whether `(source)` is one command that computes its output instead of printing a literal from it."""
     commands, comments = tokenize(source, 0, len(source))
-    if depth > _MAX_DEPTH or len(commands) != 1 or commands[0].op or commands[0].unclosed or comments:
+    if depth > _MAX_DEPTH or len(commands) != 1 or commands[0].op or comments:
         return False
     if not all(_is_safe_substitution(source[a:b], depth + 1) for a, b in commands[0].subs):
         return False
@@ -513,8 +536,6 @@ def _exempt(value: str, *, quoted: bool = False) -> bool:
     """
     if "(" in value:
         commands, _comments = tokenize(value, 0, len(value))
-        if any(command.unclosed for command in commands):
-            return False
         subs = [(a, b) for command in commands for a, b in command.subs if not quoted or value[a - 2 : a - 1] == "$"]
         if not all(_is_safe_substitution(value[a:b]) for a, b in subs):
             return False
@@ -556,7 +577,7 @@ class _CommandRedactor:
             "read": self.read_rule,
             "for": self.for_rule,
         }
-        if self.k <= self.last and (rule := rules.get(posixpath.basename(self.plain[self.k]))):
+        if self.k <= self.last and (rule := rules.get(self.plain[self.k])):
             rule(self.k)
         self.tool_rules()
         for i, word in enumerate(self.plain):
@@ -623,18 +644,40 @@ class _CommandRedactor:
         tools: dict[str, _Tool] = {}
         if self.prose and self.plain[0].startswith("-"):
             tools[""] = _LOOSE_OPTIONS
+        names: set[str] = set()
         settings: set[str] = set()
         for i, word in enumerate(self.plain):
             name = posixpath.basename(word)
+            names.add(name)
             tool = "mysql" if name.startswith("mysql") else name
             if tool in _CREDENTIAL_TOOLS:
                 tools[tool] = _CREDENTIAL_TOOLS[tool]
+            elif word == "login" and not {"docker", "podman"}.isdisjoint(names):
+                tools[word] = _CONTAINER_LOGIN
             elif word.startswith("-"):
                 for candidate in tools.values():
                     self.credential_option(i, candidate)
             if tool in _SETTERS and tool not in settings:
                 settings.add(tool)
                 self.setter_rule(i, _SETTERS[tool])
+        if "htpasswd" in names:
+            self.htpasswd_rule()
+
+    def htpasswd_rule(self) -> None:
+        """`htpasswd -b FILE USER PASSWORD`, or `-nb USER PASSWORD`."""
+        rest = iter(range([posixpath.basename(word) for word in self.plain].index("htpasswd") + 1, self.last + 1))
+        flags = ""
+        operands: list[int] = []
+        for n in rest:
+            if _HTPASSWD_FLAGS.fullmatch(self.plain[n]):
+                flags += self.plain[n]
+                if self.plain[n][-1] in "Cr":  # cost and rounds
+                    next(rest, None)
+            else:
+                operands.append(n)
+        for n in operands[1 if "n" in flags else 2 :][:1]:
+            if "b" in flags:
+                self.redact(n, n)
 
     def setter_rule(self, i: int, verbs: tuple[set[str], ...]) -> None:
         """`git config NAME VALUE`, `aws configure set NAME VALUE` and the like, with options anywhere."""
@@ -667,8 +710,6 @@ def _enclosing(spans: list[Span], pos: int) -> Span | None:
 
 def _value_spans(text: str, pos: int, limit: int, separator: str, *, prose: bool) -> tuple[Span | None, int]:
     """What to redact of the value at *pos*, up to *limit*, and where to look for the next key."""
-    if _BLANK.fullmatch(text, pos, limit):
-        return None, pos
     first = _FIRST_VALUE[separator].match(text, pos, limit)
     if first and _exempt(first[first.lastgroup or 0], quoted=prose) and _VALUE_END.match(text, first.end(), limit):
         return None, first.end()
@@ -704,7 +745,7 @@ def _text_spans(text: str, start: int, end: int, command: Command | None = None)
             limit = enclosing[1]
         span, pos = _value_spans(text, pos, limit, separator, prose=command is None)
         if span:
-            # a value that starts inside quotes keeps the closing quote
+            # `token"=abc"`: the value starts inside the quotes, and the closing quote has to stay
             opened = _enclosing(command.quotes, span[0]) if command else None
             found += [(span[0], opened[1]), (opened[1] + 1, span[1])] if opened else [span]
     return found

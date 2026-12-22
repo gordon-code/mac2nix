@@ -102,7 +102,7 @@ grep -nE '^\s*#\s*not (ported|automated)' hosts/darwin/<host>/shell.nix
 grep -n 'mac2nix: ' hosts/darwin/<host>/shell.nix
 grep -nE 'status (filename|dirname)|source |^\s*\. |; *\. ' hosts/darwin/<host>/shell.nix
 grep -n '/Users/' hosts/darwin/<host>/shell.nix
-grep -nEi 'token|secret|passw|bearer|authorization|credential|api[_-]?key| -u | -p' hosts/darwin/<host>/shell.nix
+grep -nEi 'token|secret|passw|bearer|authorization|credential|api[_-]?key| -u | -p| -a ' hosts/darwin/<host>/shell.nix
 ```
 
 Then read the whole file. Check:
@@ -113,7 +113,7 @@ Then read the whole file. Check:
   your password manager at shell start), and check that nothing after it depended on it.
 - `source` and `.` lines, and paths built from `(status filename)` or `(status dirname)`:
   `mac2nix.fish` is read from `/etc/fish`, so those paths no longer point into `~/.config/fish`, and
-  sourced files are not carried over. The comments list only sourced files with a literal path; one
+  sourced files are not carried over, apart from their functions. The comments list only sourced files with a literal path; one
   computed at run time (`source $dir/x.fish`, `for f in *.fish; . $f; end`) is not listed.
   Copy what you need, or change the line.
 - Functions that came with a plugin: they travel without the plugin's `conf.d` part, so they may miss
@@ -121,8 +121,9 @@ Then read the whole file. Check:
 - Commands that need a tool the target does not have (`starship init fish | source`).
 - `/Users/<old name>` paths: the target account may have a different name.
 - Anything that looks like a credential. Redaction goes by names and known shapes. It does not catch:
-  - a password passed by a short flag to an arbitrary tool (`docker login -p`, `redis-cli -a`,
-    `http -a`, `openssl -k`, `security ... -w`);
+  - a password passed by a short flag to a tool other than `curl`, `wget`, `mysql`, `sshpass`,
+    `docker login`, `podman login`, `redis-cli` and `htpasswd` (`http -a`, `openssl -k`,
+    `security ... -w`);
   - a secret that reaches a sensitive name through an innocent one:
     `for t in SECRET; set -gx API_TOKEN $t; end`, or a value kept in an innocently named variable;
   - a secret compared or piped: `test "$API_TOKEN" = SECRET`,
@@ -139,11 +140,15 @@ A leaked credential means rotate it, not just delete it.
 
 ## What is not carried over
 
-`conf.d/` snippets and their contents, files that `config.fish` sources, universal variables
+`conf.d/` snippets and their contents, files that `config.fish` sources (see below), universal variables
 (`set -U`, kept in `fish_variables`), plugin managers (fisher, oh-my-fish) and their plugins, and
 completions. The scan lists the `conf.d` files, sourced files and frameworks it found as comments.
 Autoload functions that use names outside `[A-Za-z0-9_.+?=-]`, case-only name collisions, and
 functions containing a redacted value are listed as comments instead.
+
+One part of a sourced file does travel: a function that the file defines unconditionally is written to
+`/etc/fish/functions/`, unless `config.fish` always defines one of that name or there is a function file of
+that name. It is then available even where `config.fish` would not have sourced the file.
 
 `mac2nix validate` reads `~/.config/fish` and the VM account's login shell, so its shell score
 says little about `/etc/fish`. Use the gates here instead.

@@ -22,6 +22,7 @@ from mac2nix.mappings.classifier import (
 )
 from mac2nix.models.services import ShellConfig
 from mac2nix.scanners._fish import (
+    JOINING_OPS,
     block_delta,
     block_depth,
     command_words,
@@ -56,7 +57,6 @@ _FUNCTION_NAME_RE = re.compile(r"[A-Za-z0-9_.+?=-]{1,100}", re.ASCII)
 _LABEL_RE = re.compile(r"[\w.+?=:@%,-]{1,100}", re.ASCII)
 _INDENT_RE = re.compile(r"[ \t]*")
 _BLOCK_WORDS = frozenset({"if", "while", "for", "switch", "begin", "function", "else", "case", "end", "{", "}"})
-_JOINING_OPS = frozenset({"|", "&&", "||"})
 _LEAVING_WORDS = frozenset({"exit", "return", "exec"})
 _STATUS_RE = re.compile(r"\$(?:pipe)?status\b")
 
@@ -67,7 +67,8 @@ _FILE_WITHHELD = "# mac2nix: config.fish withheld (sensitive)\n"
 _REPORT_DETAIL_KEYS = ("frameworks", "conf_d_files", "sourced_files")
 
 _NOT_CARRIED_NOTE = (
-    "not carried over: conf.d content, files sourced by config.fish, universal variables, "
+    "not carried over: conf.d content, files sourced by config.fish (functions they always define are "
+    "written to /etc/fish/functions), universal variables, "
     "plugins and frameworks, completions; review your fish config for anything missing"
 )
 
@@ -95,7 +96,8 @@ def _is_label(name: str) -> bool:
 
 
 def unsupported_shell_reason(shell_type: str) -> str:
-    return f"only fish is ported; the scanned login shell is {shell_type}"
+    shown = "".join(char if char.isprintable() else "?" for char in shell_type)  # it goes to the terminal
+    return f"only fish is ported; the scanned login shell is {shown}"
 
 
 @dataclass(slots=True)
@@ -123,34 +125,35 @@ def _pieces(text: str) -> list[_Piece]:
     commands = tokenize(text, 0, len(text))[0]
     pieces: list[_Piece] = []
     whiles: list[bool] = []  # one entry per open block
+    open_whiles = 0
     i = 0
     while i < len(commands):
         words, start, end = command_words(text, commands[i]), commands[i].words[0][0], commands[i].words[-1][1]
         if pieces and _continues(words):
             pieces[-1].joined = True
-        while function and function.start < start:
-            function = next(functions, None)
         if function and function.start < end:
             while i + 1 < len(commands) and commands[i + 1].words[0][0] < function.end:
                 i += 1
-            pieces.append(_Piece(start, function.end, commands[i].op in _JOINING_OPS, function=function.name))
+            pieces.append(_Piece(start, function.end, commands[i].op in JOINING_OPS, function=function.name))
             function = next(functions, None)
         else:
             delta = block_delta(words)
             word = head(words)
             whiles += [word == "while"] * delta
+            open_whiles += (word == "while") * max(delta, 0)
             pieces.append(
                 _Piece(
                     start,
                     end,
-                    commands[i].op in _JOINING_OPS,
+                    commands[i].op in JOINING_OPS,
                     delta,
                     block=delta != 0 or word in _BLOCK_WORDS,
-                    in_while=any(whiles),
+                    in_while=open_whiles > 0,
                     leaves=head(words, past_blocks=True) in _LEAVING_WORDS,
                 )
             )
-            del whiles[len(whiles) + min(delta, 0) :]
+            for _ in range(min(-delta, len(whiles))):
+                open_whiles -= whiles.pop()
         i += 1
     return pieces
 
@@ -206,22 +209,25 @@ class _Carried:
     functions: frozenset[str] = frozenset()
 
 
-def _regions(text: str, pieces: list[_Piece], lines: list[tuple[int, int]]) -> tuple[set[tuple[int, int]], set[int]]:
-    """What holds a secret: ranges of pieces that must go together, and indexes of comments."""
+def _regions(
+    text: str, pieces: list[_Piece], lines: list[tuple[int, int]]
+) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    """What holds a secret: ranges of pieces that must go together, and the spans of comments."""
     atoms = [m.start() for m in SENSITIVE_VALUE_PREFIX_RE.finditer(text)]
     atoms += [m.start() for m in re.finditer(re.escape(REDACTED), text)]
     starts = [piece.start for piece in pieces]
     group_of = _groups(pieces, lines)
     units = _units(pieces)
     unit_starts = [unit[0] for unit in units]
-    comment_starts = [comment[0] for comment in tokenize(text, 0, len(text))[1]]
+    comment_spans = tokenize(text, 0, len(text))[1]
+    comment_starts = [comment[0] for comment in comment_spans]
     ranges: set[tuple[int, int]] = set()
-    comments: set[int] = set()
+    comments: set[tuple[int, int]] = set()
     for atom in atoms:
         i = bisect_right(starts, atom) - 1
         if i < 0 or atom >= pieces[i].end:
             if (c := bisect_right(comment_starts, atom) - 1) >= 0:
-                comments.add(c)
+                comments.add(comment_spans[c])
         elif len(group_of[i]) == 1 and not pieces[i].block and not pieces[i].in_while:
             ranges.add((i, i))
         else:
@@ -247,8 +253,7 @@ def _withhold(text: str) -> _Carried | None:
         for p in pieces
     ]
     ranges, comments = _regions(text, pieces, lines)
-    comment_spans = tokenize(text, 0, len(text))[1]
-    found = [(*comment_spans[c], _LINE_WITHHELD) for c in comments]
+    found = [(*span, _LINE_WITHHELD) for span in comments]
     named: set[str] = set()
     rest = len(text) + 1
     for first, last in sorted(ranges):
@@ -258,7 +263,7 @@ def _withhold(text: str) -> _Carried | None:
             named.add(pieces[first].function or "")
         if any(piece.leaves for piece in pieces[first : last + 1]):
             unit = next(unit for unit in _units(pieces) if unit[1] >= first)
-            rest = min(lines[unit[0]][0], start)
+            rest = lines[unit[0]][0]
             break
 
     merged: list[tuple[int, int, str]] = []
@@ -268,7 +273,6 @@ def _withhold(text: str) -> _Carried | None:
         elif b > merged[-1][1]:
             merged[-1] = (merged[-1][0], b, _LINE_WITHHELD)
     if rest <= len(text):
-        rest = min([rest, *(a for a, b, _label in merged if b >= rest)])
         merged = [region for region in merged if region[0] < rest] + [(rest, len(text), _REST_WITHHELD)]
     parts: list[str] = []
     copied = 0
@@ -324,10 +328,11 @@ def _not_captured(scanned: ShellConfig, source: str) -> list[str]:
     notes: list[str] = []
     if scanned.rc_files and scanned.config_source is None:
         notes.append("[not captured] config.fish: unreadable or too large when it was scanned")
-    known = set(scanned.function_bodies)
-    for text in (source, *scanned.function_bodies.values()):
-        known.update(function_header(s.words) or "" for s in statements(text) if s.head == "function")
-    names = [name for name in scanned.functions if name not in known and not _is_secret(nix_comment(name))]
+    names = [name for name in scanned.functions if name not in scanned.function_bodies]
+    if names:  # a function defined inside another one, or only on a condition, has no body of its own
+        texts = (source, *scanned.function_bodies.values())
+        defined = {function_header(s.words) for text in texts for s in statements(text) if s.head == "function"}
+        names = [name for name in names if name not in defined and not _is_secret(nix_comment(name))]
     return notes + [f"[not captured] function {name}" for name in names]
 
 
@@ -345,8 +350,9 @@ def generate_shell(scanned: ShellConfig) -> GenerateShellResult:
     config = carried.text if carried.text.endswith("\n") or not carried.text else carried.text + "\n"
     # A function that config.fish always defines hides a file of the same name. One that it defines only
     # on a condition does not, but its own source must not become a file, which would define it always.
-    always = {block.name for block in function_blocks(source)[0] if not block.conditional}
-    sometimes = {(b.name, source[b.start : b.end]) for b in function_blocks(source)[0] if b.conditional}
+    blocks = function_blocks(source)[0]
+    always = {block.name for block in blocks if not block.conditional}
+    sometimes = {(block.name, source[block.start : block.end]) for block in blocks if block.conditional}
     in_config = {block.name for block in function_blocks(config)[0]}
     replaced = always & (in_config | carried.functions)
     files, notes, files_withheld = _function_files(
