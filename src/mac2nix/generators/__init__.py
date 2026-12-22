@@ -230,6 +230,8 @@ def generate_all(system_state: SystemState, output_dir: Path, hostname: str, dom
             or shell.functions
             or shell.function_bodies
             or shell.functions_unreadable
+            or shell.conf_d_files
+            or any(framework.name != "starship" for framework in shell.frameworks)  # works with any shell
         ):
             skipped["shell"] = "no fish configuration was found in the scan"
         else:

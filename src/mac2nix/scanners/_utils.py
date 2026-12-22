@@ -397,21 +397,28 @@ _KEYBOARD_KEY_RE = re.compile(
     r"|(?<=tmux )keys?$"
     r"|^fzf (?!api )(?:\w+ )*?keys?(?=$| (?:opts|options|command)$)"
 )
-# 16 or more characters with a digit and without a slash. The look-ahead is bounded to keep a search linear.
-OPAQUE_VALUE = r"(?=[^\s/'\"\\\0=:;,&()$]{0,256}[0-9])[^\s/'\"\\\0=:;,&()$]{16,}+(?!/)"
-_OPAQUE_WORD_RE = re.compile(r"(?<![^\s'\"=:;,&()])" + OPAQUE_VALUE)
+
+
+def _opaque(length: int) -> str:
+    """Pattern for *length* or more characters with a digit and no slash; the bounded look-ahead keeps it linear."""
+    char = r"[^\s/'\"\\\0=:;,&()$]"
+    return rf"(?={char}{{0,256}}[0-9]){char}{{{length},}}+(?!/)"
+
+
+# What a value has to look like for a name of each hint. A lower-case `short_pwd` or `file_pat` is as often a
+# local variable as a secret, unlike MYSQL_PWD and GITHUB_PAT.
+OPAQUE_VALUES = {"weak": _opaque(16), "local": _opaque(8), "strong": ""}
+_OPAQUE_WORDS = {hint: re.compile(r"(?<![^\s'\"=:;,&()])" + value) for hint, value in OPAQUE_VALUES.items()}
 
 
 @functools.lru_cache(maxsize=4096)
-def shell_name_hint(name: str) -> Literal["strong", "weak"] | None:
+def shell_name_hint(name: str) -> Literal["strong", "local", "weak"] | None:
     """How strongly a shell variable, alias or option name suggests that its value is a secret."""
     if name.lower().replace("-", "_") in _ORDINARY_NAMES:
         return None
     hint = None
     for words in ([part.lower() for part in _NON_ALNUM_RE.split(name)], _tokenize(name)):
         text = _KEYBOARD_KEY_RE.sub("", " ".join(words)).strip()
-        if _SECRET_LAST_WORD_RE.search(text):
-            return "strong"
         for numbered in text.split():
             word = numbered.rstrip("0123456789")
             singular = word if word.endswith("ss") else word.removesuffix("s")
@@ -420,15 +427,16 @@ def shell_name_hint(name: str) -> Literal["strong", "weak"] | None:
             if word in _SECRET_WORDS or any(p in word for p in _SECRET_PARTS) or singular.endswith(_SECRET_ENDINGS):
                 return "strong"
             if singular in _WEAK_WORDS:
-                hint = "weak"
+                hint = hint or "weak"
+        if _SECRET_LAST_WORD_RE.search(text):
+            hint = "local" if name.islower() else "strong"
     return hint
 
 
 def holds_secret(name: str, value: str) -> bool:
     """Whether *value*, given to a shell variable, alias or option called *name*, is likely a secret."""
     hint = shell_name_hint(name)
-    looks_like_token = hint == "weak" and (REDACTED in value or _OPAQUE_WORD_RE.search(value) is not None)
-    return hint == "strong" or looks_like_token
+    return hint is not None and (REDACTED in value or _OPAQUE_WORDS[hint].search(value) is not None)
 
 
 def redact_sensitive_keys(data: dict[str, Any]) -> None:

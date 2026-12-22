@@ -405,6 +405,16 @@ _LEAKS = [
     "abbr -a --position anywhere mytoken @@",
     "npm config set //npm.corp/:_authToken @@",
     "npm config set //npm.corp/:_authToken=@@",
+    """curl -d '{"user":"a","pwd":"@@"}' x""",
+    """echo '{"pwd": "@@"}'""",
+    'set -gx ODBC "DRIVER={x}; SERVER=db; UID=sa; PWD=@@"',
+    'sqlcmd "UID=sa PWD=@@"',
+    'sqlcmd "PWD=@@ User ID=sa"',
+    "# db pwd: @@",
+    "echo 'pwd: @@'",
+    "vault login -method token @@",
+    "set -gx API_TOKEN (cat ~/x | xargs -I@ echo @@)",
+    "set -gx API_TOKEN (sudo -u me echo @@)",
     "vault login @@",
     "vault login -no-print @@",
     "ngrok authtoken @@",
@@ -621,7 +631,21 @@ _SURVIVORS = [
     "env PWD=/tmp cmd",
     "alias pwd='pwd -P'",
     'echo "pwd=$PWD"',
-    "echo 'pwd: show the directory'",
+    "echo 'pwd: /tmp'",
+    "docker run -e PWD=/app -it x",
+    "docker run -e PWD=app -it x",
+    "apptainer exec --pwd=/work img",
+    """set -l short_pwd (string replace -r "^$HOME" '~' $PWD)""",
+    "set -g theme_show_pwd yes",
+    "set -l last_pwd ''",
+    "set -l file_pat '*.log'",
+    "vault login -method oidc role=dev",
+    "vault login -no-print -address https://vault.example.com -method=github",
+    "alias vl2 'vault login -address https://vault.example.com -method=github'",
+    'echo "Not logged in, run vault login first"',
+    'echo "ngrok config add-authtoken <token>"',
+    "set -gx API_TOKEN (cat ~/.env | grep GITHUB_TOKEN | cut -d= -f2)",
+    "set -gx API_TOKEN (cat ~/.env | grep '^GITHUB_TOKEN=' | cut -d= -f2)",
     "vault login",
     "vault login $VAULT",
     "vault login -method=userpass username=me",
@@ -799,6 +823,7 @@ _OPAQUE = "A1b2C3d4" + "E5f6G7h8I9"
         "set -l session (echo @@)",
         "setenv MY_SESSION @@",
         "abbr -a session @@",
+        "alias vl 'vault login @@'",
     ],
 )
 def test_words_with_an_everyday_meaning_need_a_value_that_looks_like_a_token(template: str) -> None:
@@ -822,6 +847,14 @@ def test_names_with_an_everyday_meaning_depend_on_the_value(name: str) -> None:
         "a b c 1 2 3 4 5 6",
     ):
         assert not holds_secret(name, value)
+
+
+@pytest.mark.parametrize("name", ["db_pwd", "my_pat", "ghpat"])
+def test_lower_case_names_that_may_be_local_need_a_value_of_some_length_with_a_digit(name: str) -> None:
+    assert holds_secret(name, "abcdefg1")
+    assert not holds_secret(name, "abcdef1")
+    assert not holds_secret(name, "*.abcdefgh")
+    assert holds_secret(name.upper(), "x")
 
 
 def test_a_byte_order_mark_does_not_hide_the_first_command() -> None:
@@ -892,6 +925,7 @@ def fill(unit: str, before: str = "", after: str = "") -> str:
         pytest.param(fill("a", "set session "), id="one-long-weak-value"),
         pytest.param(fill("vault login a "), id="positional-in-one-command"),
         pytest.param(fill("git config "), id="setters-without-a-name"),
+        pytest.param(fill("PWD=a ", "echo '", "'"), id="directory-assignments"),
         pytest.param(fill("echo a | read session | "), id="weak-read-pipelines"),
         pytest.param(fill("echo {a,b ", "# "), id="open-braces-in-a-comment"),
     ],

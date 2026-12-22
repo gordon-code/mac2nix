@@ -11,7 +11,7 @@ import pytest
 
 from mac2nix.generators import GenerateError, generate_all
 from mac2nix.models.preferences import PreferencesDomain, PreferencesResult
-from mac2nix.models.services import ShellConfig
+from mac2nix.models.services import ShellConfig, ShellFramework
 from mac2nix.models.system import SystemConfig
 from mac2nix.models.system_state import SystemState
 from tests._generate_helpers import _register_fake_host
@@ -382,7 +382,8 @@ class TestGenerateAllShell:
         host_dir = _register_fake_host(output_dir, "myhost")
         generate_all(_shell_state(_fish_shell()), output_dir, "myhost", {"shell"})
         earlier = (host_dir / "shell.nix").read_text()
-        empty = ShellConfig(shell_type="fish", config_source=None)
+        starship = ShellFramework(name="starship", path=Path("/h/.config/starship.toml"))
+        empty = ShellConfig(shell_type="fish", config_source=None, frameworks=[starship])
 
         result = generate_all(_shell_state(empty), output_dir, "myhost", {"shell"})
 
@@ -404,6 +405,25 @@ class TestGenerateAllShell:
 
         assert result.ran == {"shell"}
         assert "# not ported: [not captured]" in (host_dir / "shell.nix").read_text()
+
+    @pytest.mark.parametrize(
+        ("found", "note"),
+        [
+            ({"conf_d_files": [Path("/h/conf.d/00-main.fish")]}, "conf.d snippets are not captured: 00-main.fish"),
+            ({"frameworks": [ShellFramework(name="fisher")]}, "no direct nix-darwin equivalent: fisher"),
+        ],
+    )
+    def test_a_setup_without_a_config_or_functions_is_rendered_with_what_is_not_carried(
+        self, tmp_path: Path, found: dict[str, Any], note: str
+    ) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+        shell = ShellConfig(shell_type="fish", config_source=None, **found)
+
+        result = generate_all(_shell_state(shell), output_dir, "myhost", {"shell"})
+
+        assert result.ran == {"shell"}
+        assert note in (host_dir / "shell.nix").read_text()
 
     def test_a_scan_file_round_trip_keeps_the_source_capture_marker(self, tmp_path: Path) -> None:
         output_dir = tmp_path / "repo"

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from operator import itemgetter
 
 from mac2nix.scanners._utils import (
-    OPAQUE_VALUE,
+    OPAQUE_VALUES,
     PRIVATE_KEY_RE,
     REDACTED,
     SENSITIVE_VALUE_PREFIX_RE,
@@ -58,6 +58,7 @@ _PRINTERS = frozenset(
 # Commands that run the command in their arguments, and commands that print matching parts of their input.
 _WRAPPERS = frozenset({"command", "builtin", "sudo", "nohup", "time", "xargs"})
 _MATCHERS = frozenset({"grep", "egrep", "fgrep", "rg"})
+_VARIABLE_PATTERN = re.compile(r"""["']?\^?[A-Z]+(?:_[A-Z0-9]+)*=?["']?""")  # `grep GITHUB_TOKEN`
 _REDIRECTION = re.compile(r"(?:<(?!<)|[0-9&]?>>?[?|]?&?)(.*)", re.DOTALL)
 _LONG_OPTION = re.compile(r"--[A-Za-z][\w-]*")
 _ABBR_TAKES_VALUE = frozenset({"-p", "--position", "-r", "--regex", "-f", "--function", "-c", "--command"})
@@ -68,7 +69,7 @@ _FIRST_VALUE = {
     ":": re.compile(r"""[\\\0]*["'](?P<q>[^"'\\\0]*+)|(?P<h>[^"'\\\0\n]++)"""),
     "=": re.compile(r"""[\\\0]*["'](?P<q>[^"'\\\0]*+)|(?P<h>[^\s"'\\\0;,}&]++)"""),
 }
-_TOKEN_VALUE = re.compile(r"[\\\0'\"]*+" + OPAQUE_VALUE)
+_HINTED_VALUES = {hint: re.compile(r"[\\\0'\"]*+" + value) for hint, value in OPAQUE_VALUES.items()}
 _COOKIE_HEADERS = frozenset({"cookie", "set-cookie"})
 _VALUE_END = re.compile(r"""[\\\0"']*(?:$|(?=[\s;,}&)\]|]))""")
 _PROSE_QUOTE = re.compile(r"""(?<![^\s=(\[{,:\0])(?:"[^"]*"|'[^']*')(?![^\s;)\]},:\\\0])""")
@@ -80,6 +81,8 @@ _USERINFO = re.compile(r"[^\s/:@]+:[^\s@]+@")  # name:password@host without a sc
 _NAME_AND_PASSWORD = re.compile(r"\A(?!\d+:\d+\Z)[^\s:]+:(?!//).")
 _COOKIE_PAIR = re.compile("=")
 _NAMED_VALUE = re.compile(r"\w+=[^=]")
+_PATH_VALUE = re.compile(r"[\\\0'\"]*+[/~.]")
+_LOGIN_KEY = re.compile(r"\b(?:uid|user|username|user id)[ ]?=", re.IGNORECASE)  # of a connection string
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +137,10 @@ _POSITIONAL = {
     "ngrok": [(({"authtoken"},), 0), (({"config"}, {"add-authtoken"}), 0)],
     "networksetup": [(({"-setairportnetwork"},), 2)],
 }
+_POSITIONAL_TAKES_VALUE = frozenset(
+    {"address", "ca-cert", "ca-path", "client-cert", "client-key", "field", "format", "header", "method", "mfa"}
+    | {"namespace", "path", "tls-server-name", "wrap-ttl", "config", "log", "log-format", "log-level", "region"}
+)
 
 
 @dataclass(slots=True)
@@ -537,6 +544,9 @@ def _is_safe_stage(words: list[str], *, piped: bool) -> bool:
     first = _skip(words, _WRAPPERS)
     if first >= len(words):
         return False
+    names = [posixpath.basename(unquote(word)) for word in words[first:]]
+    if first and names[0].startswith("-"):  # `sudo -u me echo SECRET`
+        first += next((n for n, name in enumerate(names) if name in _PRINTERS), 0)
     name = posixpath.basename(unquote(words[first]))
     rest = iter(words[first + 1 :])
     operands: list[str] = []
@@ -548,7 +558,9 @@ def _is_safe_stage(words: list[str], *, piped: bool) -> bool:
             operands.append(word)
     if name == "string":  # literals other than separators could be the secret being assembled
         operands = [w for w in operands[1:] if not w.startswith("-")]
-    elif not _PRINTERS.isdisjoint({name, name.rstrip("0123456789.")}) or (piped and name in _MATCHERS):
+    elif piped and name in _MATCHERS:
+        operands = [w for w in operands if not (_SHORT_FLAG.fullmatch(w) or _VARIABLE_PATTERN.fullmatch(w))]
+    elif not _PRINTERS.isdisjoint({name, name.rstrip("0123456789.")}):
         operands = [w for w in operands if not _SHORT_FLAG.fullmatch(w)]
     else:  # `--default VALUE` is printed when the command finds nothing
         found = [(_DEFAULT_OPTION.fullmatch(unquote(w)), i) for i, w in enumerate(operands)]
@@ -723,8 +735,15 @@ class _CommandRedactor:
     def operands_after(self, i: int, verbs: tuple[set[str], ...]) -> list[int]:
         """Indexes of the words after *verbs*, which select an action of the tool at *i*, without the options."""
         rest = iter(range(i + 1, self.last + 1))
-        selected = all(any(self.plain[n] in verb for n in rest) for verb in verbs)
-        return [n for n in rest if not self.words[n].startswith("-")] if selected else []
+        if not all(any(self.plain[n] in verb for n in rest) for verb in verbs):
+            return []
+        operands: list[int] = []
+        for n in rest:
+            if not self.words[n].startswith("-"):
+                operands.append(n)
+            elif self.plain[n].lstrip("-") in _POSITIONAL_TAKES_VALUE:
+                next(rest, None)
+        return operands
 
     def setter_rule(self, i: int, verbs: tuple[set[str], ...]) -> None:
         """`git config NAME VALUE`, `aws configure set NAME VALUE` and the like, with options anywhere."""
@@ -734,9 +753,10 @@ class _CommandRedactor:
                 return
 
     def positional_rule(self, i: int, verbs: tuple[set[str], ...], position: int) -> None:
-        """`vault login SECRET`, but not `vault login -method=userpass username=me`."""
+        """`vault login SECRET`, but not `vault login -method userpass username=me` or "run vault login first"."""
         for n in self.operands_after(i, verbs)[position : position + 1]:
-            if not _NAMED_VALUE.match(self.plain[n]):
+            named = position == 0 and _NAMED_VALUE.match(self.plain[n])
+            if not named and (not self.prose or _HINTED_VALUES["weak"].match(self.plain[n])):
                 self.redact(n, n)
 
     def credential_option(self, i: int, tool: _Tool) -> None:
@@ -767,11 +787,15 @@ def _value_spans(text: str, pos: int, limit: int, separator: str, *, prose: bool
     return None if _exempt(text[pos:limit], quoted=prose) else (pos, limit), limit
 
 
-def _is_working_directory(text: str, key: re.Match[str], start: int, *, assigns: bool) -> bool:
+def _is_working_directory(text: str, key: re.Match[str], start: int, end: int, *, assigns: bool) -> bool:
     """Whether the name `pwd` is the directory rather than a password, as in `Server=x;PWD=secret`."""
-    if key["s"] == ":" or (assigns and key.start("n") == start):
+    if _PATH_VALUE.match(text, key.end(), end):
         return True
-    return key["n"].isupper() and text[key.start() - 1 : key.start()] not in {";", "?", "&"}
+    if key["s"] == ":":
+        return False
+    if key["n"].isupper() and text[key.start() - 1 : key.start()] not in {";", "?", "&"}:
+        return _LOGIN_KEY.search(text, max(start, key.start() - 1024), min(end, key.end() + 1024)) is None
+    return assigns and key.start("n") == start
 
 
 def _text_spans(
@@ -793,12 +817,12 @@ def _text_spans(
         if separator == ":" and text[key.start() - 1 : key.start()] == "/":
             continue
         if name.lower() == "pwd":
-            hint = None if _is_working_directory(text, key, start, assigns=assigns) else "strong"
+            hint = None if _is_working_directory(text, key, start, end, assigns=assigns) else "strong"
         elif name.lower() in _COOKIE_HEADERS and separator == ":":
             hint = "strong"
         else:
             hint = shell_name_hint(name)
-        if hint is None or (hint == "weak" and not _TOKEN_VALUE.match(text, pos, limit)):
+        if hint is None or not _HINTED_VALUES[hint].match(text, pos, limit):
             continue
         if command and _enclosing(command.subs, key.start()):
             continue
