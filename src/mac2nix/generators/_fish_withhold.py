@@ -4,8 +4,9 @@ Leaving out only the secret could make other code run that the part left out use
 acted on it goes too. The text is read as pieces: single commands, and whole function definitions. Starting
 from the pieces that hold a secret, four rules are followed until nothing new goes:
 
-1. A piece that shares its line, its pipeline or its `$status` with others takes its unit along: the whole
-   top-level statement, and those joined to it. So does a block header, and anything in a `while`. Here the
+1. A piece takes along the statement it is part of, with all that shares its line, its pipeline or its
+   `$status`. That is the innermost such statement: others in the same `if` or `begin` block stay. The block
+   goes as well when its own output or status is used, or when it is a `while`, and so on outwards. Here the
    last line acts on how curl ended, so all four go:
 
        if test -d /srv
@@ -20,23 +21,28 @@ from the pieces that hold a secret, four rules are followed until nothing new go
        set -l cache SECRET
        rm -r "$cache"/tmp
 
-4. Code that could have ended the file (`exit`, `return`, `exec`) takes along the rest of the file. Here
-   rule 2 applies to the second line, and then this one to all that follows it:
+4. Code that could have ended the file (`exit`, `return`, `exec`) takes along the rest of the file, and code
+   with a `break` or `continue` the loop around it. Here rule 2 applies to the second line, and then this one
+   to all that follows it:
 
        function on_vpn; curl --token SECRET https://vpn.example.com; end
        on_vpn; or exit
 
-Functions and variables are followed by name. Not followed are names that are only known when the config runs
-(`$cmd`), files that it sources, and events: an `--on-event` function counts as one that nothing calls.
+Functions and variables are followed by name. What else a part left out may have changed is not followed: the
+working directory, files, the umask, and exported variables that only other programs read. Neither are names
+that are only known when the config runs (`$cmd`), files that it sources, and events: an `--on-event` function
+counts as one that nothing calls.
 """
 
 from __future__ import annotations
 
 import re
 from bisect import bisect_left, bisect_right
-from collections import defaultdict, deque
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from heapq import heappop, heappush
+from itertools import accumulate
 
 from mac2nix.scanners._fish import (
     JOINING_OPS,
@@ -59,16 +65,20 @@ _INDENT_RE = re.compile(r"[ \t]*")
 _SECRET_RE = re.compile(f"{re.escape(REDACTED)}|{SENSITIVE_VALUE_PREFIX_RE.pattern}")
 
 _MAX_DEPTH = 24
-_BLOCK_WORDS = frozenset({"if", "while", "for", "switch", "begin", "function", "else", "case", "end", "{", "}"})
+_BRANCH_WORDS = frozenset({"else", "case", "end", "}"})
 _LEAVES_SHELL = frozenset({"exit", "exec"})
 _LEAVES_FILE = _LEAVES_SHELL | {"return"}
+_LEAVES_LOOP = frozenset({"break", "continue"})
 
 _ON_STATUS = "$status"  # in place of a command word, for a command that acts on how the one before it ended
 _STATUS_RE = re.compile(r"\$(?:pipe)?status\b")
-_KEEPS_STATUS = frozenset({"", "set", "for", "switch", "case", "end", "}"})  # "" is a bare begin, else or {
+# Commands after which the status before them can still be there; "" is a bare begin, else or {, and `source` one
+# of a file without commands.
+_KEEPS_STATUS = frozenset({"", "set", "for", "switch", "case", "end", "}", "source", "."})
 _VARIABLE_RE = re.compile(r"\$(\w+)")
 _MATCH_GROUP_RE = re.compile(r"\(\?P?<(\w+)>")  # `string match -r` sets a variable for each
-_ON_VARIABLE_RE = re.compile(r"(?:-v|--on-variable=?)(\w*)")
+# The option of a function header that makes an event call the function: its letter or name, and its value.
+_EVENT_RE = re.compile(r"-(?!-)[^dwaVevjps]*([evjps])(.*)|--on-([a-z-]+)=?(.*)")
 _SET_QUERY_RE = re.compile(r"-[A-Za-z]*[qnS][A-Za-z]*|--(?:query|names|show)")
 _SET_ERASE_RE = re.compile(r"-[A-Za-z]*e[A-Za-z]*|--erase")
 
@@ -123,11 +133,6 @@ class _Code:
                 self.reads.update(names)
             if not tests:
                 self.sets.update(names if erases else names[:1])
-        elif name in {"read", "export", "for"}:
-            names = operands[:1] if name == "for" else operands
-            self.sets.update(operand.split("=")[0] for operand in names)
-        elif name == "string":
-            self.sets.update(group for operand in operands for group in _MATCH_GROUP_RE.findall(operand))
         elif name == "function":
             self.defines.add(function_header(args) or "")
         elif name == "alias":
@@ -144,7 +149,23 @@ class _Code:
             return " ".join(map(unquote, args))
         elif name in {"bind", "trap"}:  # a key or a signal runs it later
             return "\n".join(operands)
+        else:
+            self.sets.update(_assigned(name, operands))
         return ""
+
+
+def _assigned(name: str, operands: list[str]) -> Iterable[str]:
+    """The variables that a command other than `set` sets."""
+    if name == "for":
+        return operands[:1]
+    if name in {"read", "export"}:
+        return [operand.split("=")[0] for operand in operands]
+    if name == "string":
+        return [group for operand in operands for group in _MATCH_GROUP_RE.findall(operand)]
+    if name == "argparse":  # `t/token=` sets $_flag_t and $_flag_token
+        specs = [re.split(r"[=!?+*&]", operand)[0].replace("-", "_") for operand in operands]
+        return ["argv", *(f"_flag_{option}" for spec in specs for option in spec.split("/"))]
+    return []
 
 
 def _alias(args: list[str]) -> tuple[str, str]:
@@ -204,7 +225,7 @@ def _entry(words: list[str]) -> str:
 
 @dataclass(slots=True)
 class _Piece:
-    """A top-level command or a whole function definition of config.fish, or a function file."""
+    """A command or a whole function definition of config.fish, or a function file."""
 
     step: _Step
     code: _Code = field(default_factory=_Code)
@@ -212,13 +233,16 @@ class _Piece:
     body: list[_Step] = field(default_factory=list)  # that code
     source: str | None = None  # of a function that is always defined
     is_function: bool = False
+    on_event: bool = False  # an event can call the function
     watches: str = ""  # the variable of an --on-variable function, which runs when that is set
     start: int = 0
     end: int = 0
     lines: tuple[int, int] = (0, 0)
     joined: bool = False  # by a pipe, && or || to the next piece, or that one acts on its status
-    unit: int = -1  # -1 is before all of config.fish
-    alone: bool = True  # can go without the rest of its unit
+    # Indexes of pieces; -1 for a function file, which is there before all of config.fish.
+    group: tuple[int, int] = (-1, -1)  # first and last of those that go when this one does
+    top: int = -1  # the first one of its top-level statement
+    place: int = -1  # from which on code may depend on it: its own, or that of the outermost `for` around it
 
 
 def _definition(text: str, commands: list[Command], name: str) -> _Piece:
@@ -241,12 +265,14 @@ def _single(text: str, command: Command) -> _Piece:
     return piece
 
 
-def _watched(words: list[str]) -> str:
-    """The variable of `--on-variable` among the words of a function header."""
-    for word, following in zip(words, [*words[1:], ""], strict=True):
-        if match := _ON_VARIABLE_RE.fullmatch(word):
-            return match[1] or following
-    return ""
+def _set_event(piece: _Piece, words: list[str]) -> None:
+    """Fill in `on_event` and `watches` from the words of the function header."""
+    plain = [unquote(word) for word in words]
+    for word, following in zip(plain, [*plain[1:], ""], strict=True):
+        if match := _EVENT_RE.fullmatch(word):
+            piece.on_event = True
+            if (match[1] or match[3]) in {"v", "variable"}:
+                piece.watches = match[2] or match[4] or following
 
 
 def _pieces(text: str, files: Iterable[_Piece] = ()) -> list[_Piece]:
@@ -266,7 +292,7 @@ def _pieces(text: str, files: Iterable[_Piece] = ()) -> list[_Piece]:
             piece = _definition(text, commands[i : last + 1], block.name)
             words, end = command_words(text, first), block.end
             piece.source = None if block.conditional else text[block.start : end]
-            piece.watches = _watched(words)
+            _set_event(piece, words)
             piece.step.op = commands[last].op
             if _entry(words) == _ON_STATUS:
                 piece.step.entry = _ON_STATUS
@@ -285,37 +311,88 @@ def _pieces(text: str, files: Iterable[_Piece] = ()) -> list[_Piece]:
     return pieces
 
 
+@dataclass(slots=True, eq=False)
+class _Group:
+    """Statements next to each other in the same block that only go together."""
+
+    first: int
+    last: int
+    outer: _Group | None  # the group with the block that these are in, None at the top level
+    apart: bool  # can go without `outer`
+    top: int  # first piece of the outermost one
+    goes_with: _Group | None = None
+
+
+@dataclass(slots=True)
+class _Level:
+    """An open block, or the file."""
+
+    opener: _Group | None = None  # the group that the block is in
+    loop: int = -1  # the piece that opens the outermost `for` around the contents
+    group: _Group | None = None  # the last one of the contents
+
+
 def _link(pieces: list[_Piece], files: Iterable[_Piece]) -> None:
-    """Fill in `joined`, `unit` and `alone`."""
+    """Fill in what the pieces have to do with each other: `joined`, `group`, `top` and `place`."""
     acting, passing = _status_functions([*pieces, *files])
     acts = _flow([piece.step for piece in pieces], acting, passing, at_end=False)
     for i, piece in enumerate(pieces):
         piece.joined = piece.step.op in JOINING_OPS or acts[i + 1]
 
-    opened: list[int] = []  # one entry per open block
-    tied = [0] * len(pieces)  # changes in the number of blocks around that only go whole
-    apart = [True] * (len(pieces) + 1)  # whether nothing connects piece i to the one before it
-    unit = -1
+    ties = _ties(pieces)
+    groups: list[_Group] = []
+    levels = [_Level()]
+    of_piece: list[_Group] = []
     for i, piece in enumerate(pieces):
-        if i:
-            apart[i] = not pieces[i - 1].joined and piece.lines[0] > pieces[i - 1].lines[1]
-        unit += apart[i] and not opened
-        piece.unit = unit
-        opened += [i] * piece.step.delta
-        for _ in range(min(-piece.step.delta, len(opened))):
-            start = opened.pop()
+        connected = i > 0 and (pieces[i - 1].joined or piece.lines[0] <= pieces[i - 1].lines[1])
+        step = piece.step
+        if len(levels) > 1 and (step.delta < 0 or step.word in _BRANCH_WORDS):  # part of what opened the block
+            if connected and (inner := levels[-1].group):
+                inner.apart = False
+            opener = levels[max(len(levels) + min(step.delta, -1), 1)].opener
+            del levels[max(len(levels) + step.delta, 1) :]
+            levels[-1].group = opener if step.delta < 0 else None
+            group = opener
+        else:
+            group = levels[-1].group if connected else None
+        if group is None:
+            outer = levels[-1].opener
+            group = _Group(i, i, outer, apart=not (connected or ties[i]), top=outer.top if outer else i)
+            groups.append(group)
+            levels[-1].group = group
+        group.last = i
+        of_piece.append(group)
+        in_loop = levels[-1].loop
+        piece.place = i if in_loop < 0 else in_loop
+        loop = i if in_loop < 0 and step.word == "for" else in_loop
+        levels += [_Level(group, loop) for _ in range(step.delta)]
+
+    for group in groups:  # a block comes before those inside it
+        if group.outer and not group.apart:
+            group.goes_with = group.outer.goes_with or group.outer
+    for piece, group in zip(pieces, of_piece, strict=True):
+        largest = group.goes_with or group
+        piece.group = (largest.first, largest.last)
+        piece.top = group.top
+
+
+def _ties(pieces: list[_Piece]) -> list[int]:
+    """For each piece, how many of the blocks around it only go whole."""
+    changes = [0] * (len(pieces) + 1)
+    opened: list[tuple[int, bool]] = []  # the piece that opens each block, and whether the block is a condition
+    for i, piece in enumerate(pieces):
+        step = piece.step
+        opened += [(i, step.word == "else" or n > 0) for n in range(step.delta)]  # `if begin` opens two
+        for _ in range(min(-step.delta, len(opened))):
+            start, condition = opened.pop()
             opener = pieces[start]
             # A `for` whose first command acts on the status that the last one left the time before.
             repeats_on_status = opener.step.entry == "" and opener.joined
             piped = start > 0 and pieces[start - 1].step.op == "|"
-            if opener.step.loops or piece.joined or piped or repeats_on_status:
-                tied[start] += 1
-                tied[i] -= 1
-    around = 0
-    for i, piece in enumerate(pieces):
-        around += tied[i]
-        is_block = piece.step.delta != 0 or piece.step.word in _BLOCK_WORDS
-        piece.alone = apart[i] and apart[i + 1] and not (is_block or around)
+            if condition or opener.step.loops or piece.joined or piped or repeats_on_status:
+                changes[start + 1] += 1
+                changes[i] -= 1
+    return list(accumulate(changes))
 
 
 def _status_functions(pieces: list[_Piece]) -> tuple[set[str], set[str]]:
@@ -351,6 +428,8 @@ def _flow(steps: list[_Step], acting: set[str], passing: set[str], *, at_end: bo
         after = at_end if step.returns else result[i + 1] or result[skips.get(i, i + 1)]
         result[i] = step.entry in acting or not (step.inner.isdisjoint(acting) and step.inner.isdisjoint(passing))
         result[i] |= (after or step.decides) and (step.entry == "" or step.entry in passing)
+        # The status is only set when a pipeline ends, and not at all by a command in the background.
+        result[i] |= step.op in {"|", "&"} and result[i + 1]
     return result
 
 
@@ -359,7 +438,7 @@ def _skips(steps: list[_Step]) -> dict[int, int]:
     result: dict[int, int] = {}
     markers: list[int] = []  # the last one of each open block
     for i, step in enumerate(steps):
-        if markers and step.delta <= 0 and step.word in _BLOCK_WORDS:
+        if markers and step.delta <= 0 and step.word in _BRANCH_WORDS:
             if steps[markers[-1]].word not in {"begin", "{", "function"}:  # these always run
                 result[markers[-1]] = i
             markers[-1] = i
@@ -375,21 +454,20 @@ class _Spread:
     """What goes when some pieces go.
 
     `out` has the indexes of the pieces left out, `lost` those of the definitions whose function is then
-    gone, and `rest` is the unit from which on everything is out. A definition in `movable` can become a
+    gone, and `rest` is the piece from which on everything is out. A definition in `movable` can become a
     function file, so it is only lost by holding a secret or by calling something that is lost.
     """
 
-    def __init__(self, pieces: list[_Piece], movable: set[int]) -> None:
-        self.pieces, self.movable = pieces, movable
+    def __init__(self, pieces: list[_Piece], files: list[_Piece], movable: set[int]) -> None:
+        self.pieces, self.movable = [*pieces, *files], movable
         self.out: set[int] = set()
         self.lost: set[int] = set()
-        self.units: dict[int, list[int]] = defaultdict(list)
+        self.groups: dict[int, int] = {}  # those that are out: first piece to last
         self.definitions: dict[str, list[int]] = defaultdict(list)
         self.callers: dict[str, list[int]] = defaultdict(list)
         self.readers: dict[str, list[int]] = defaultdict(list)
         self.watchers: dict[str, list[int]] = defaultdict(list)
-        for i, piece in enumerate(pieces):
-            self.units[piece.unit].append(i)
+        for i, piece in enumerate(self.pieces):
             for name in piece.code.calls:
                 self.callers[name].append(i)
             for name in piece.code.reads:
@@ -399,82 +477,84 @@ class _Spread:
             if piece.watches:
                 self.watchers[piece.watches].append(i)
         self.first_calls = self._first_calls()
-        self.rest = max(self.units, default=-1) + 1
-        self._whole: set[int] = set()
-        self._events: deque[tuple[str, str, int]] = deque()  # what happened to which name, from which unit on
+        self.rest = len(pieces)
+        # What happened to which name, from which piece on. In that order, each has to be followed only once.
+        self._events: list[tuple[int, str, str]] = []
         self._seen: dict[tuple[str, str], int] = {}
 
     def take(self, i: int, *, along: bool = False) -> None:
-        """Leave piece *i* out; *along* when that is only because its unit goes."""
+        """Leave piece *i* out; *along* when that is only because its group goes, or the rest of the file."""
         piece = self.pieces[i]
         new = i not in self.out
         self.out.add(i)
         if new and (piece.name is None or piece.watches):
-            self._skip(piece, piece.unit)
+            self._skip(piece, piece.place)
         if piece.name is not None and i not in self.lost and not (along and self._can_move(i)):
             self.lost.add(i)
-            self._events += [("gone", name, piece.unit) for name in piece.code.defines]
-        if new and not piece.alone:
-            self.take_unit(piece.unit)
+            self._add("gone", piece.code.defines, piece.place)
+        if new and not along and piece.group[0] >= 0:
+            first, last = piece.group
+            self.groups[first] = last
+            for member in range(first, last + 1):
+                self.take(member, along=True)
 
-    def take_unit(self, unit: int) -> None:
-        if unit not in self._whole:
-            self._whole.add(unit)
-            for i in self.units[unit]:
-                self.take(i, along=True)
-
-    def take_rest(self, unit: int) -> None:
-        end, self.rest = self.rest, min(unit, self.rest)
-        for taken in range(self.rest, end):
-            self.take_unit(taken)
+    def take_rest(self, first: int) -> None:
+        end, self.rest = self.rest, min(first, self.rest)
+        for i in range(self.rest, end):
+            self.take(i, along=True)
 
     def follow(self) -> None:
         """Take out what depends on what is out. Code outside functions only depends on what comes before it."""
         while self._events:
-            event, name, unit = self._events.popleft()
-            if self._seen.get((event, name), unit + 1) <= unit:
+            place, event, name = heappop(self._events)
+            if self._seen.get((event, name), place + 1) <= place:
                 continue
-            self._seen[event, name] = unit
+            self._seen[event, name] = place
             if event == "skipped":  # a call of the function
                 for i in self.definitions[name]:
-                    self._skip(self.pieces[i], unit)
+                    self._skip(self.pieces[i], place)
                 continue
             if event == "unset":
                 for i in self.watchers[name]:
-                    self._skip(self.pieces[i], unit)
+                    self._skip(self.pieces[i], place)
             for i in (self.readers if event == "unset" else self.callers)[name]:
                 piece = self.pieces[i]
                 if piece.name is None:
-                    if piece.unit >= unit:
+                    if i >= place:
                         self.take(i)
                 elif event == "gone" or piece.watches:
                     self.take(i)
                 else:  # the definition stays, but calling it does something else now
-                    self._events += [("changed", defined, unit) for defined in piece.code.defines]
+                    self._add("changed", piece.code.defines, place)
 
-    def _skip(self, piece: _Piece, unit: int) -> None:
-        """The code of *piece* would have run at *unit*."""
-        self._events += [("unset", name, unit) for name in piece.code.sets]
-        self._events += [("gone", name, unit) for name in piece.code.defines if name != piece.name]
-        self._events += [("skipped", name, unit) for name in piece.code.calls]
+    def _add(self, event: str, names: Iterable[str], place: int) -> None:
+        for name in names:
+            heappush(self._events, (place, event, name))
+
+    def _skip(self, piece: _Piece, place: int) -> None:
+        """The code of *piece* would have run at *place*."""
+        self._add("unset", piece.code.sets, place)
+        self._add("gone", piece.code.defines - {piece.name}, place)
+        self._add("skipped", piece.code.calls, place)
         if piece.code.calls & (_LEAVES_FILE if piece.name is None else _LEAVES_SHELL):
-            self.take_rest(unit)
+            self.take_rest(self.pieces[place].top)
+        if piece.code.calls & _LEAVES_LOOP:
+            self.take(place)
 
     def _can_move(self, i: int) -> bool:
         """Whether the function can become a file. Code before the definition would find that, too."""
-        piece = self.pieces[i]
-        return i in self.movable and self.first_calls.get(piece.name or "", piece.unit) >= piece.unit
+        return i in self.movable and self.first_calls.get(self.pieces[i].name or "", i) >= i
 
     def _first_calls(self) -> dict[str, int]:
-        """The unit that first calls each function, itself or through others."""
+        """The piece that first calls each function, itself or through others."""
         result: dict[str, int] = {}
-        for piece in self.pieces:
+        for i, piece in enumerate(self.pieces):
             waiting = list(piece.code.calls) if piece.name is None or piece.watches else []
             while waiting:
                 name = waiting.pop()
                 if name not in result:
-                    result[name] = piece.unit
-                    waiting += [call for i in self.definitions[name] for call in self.pieces[i].code.calls]
+                    result[name] = i
+                    waiting += [call for n in self.definitions[name] for call in self.pieces[n].code.calls]
         return result
 
 
@@ -523,7 +603,7 @@ def withhold(text: str, bodies: dict[str, str]) -> Carried:
     starts = [piece.start for piece in pieces]
     held = {i for secret in secrets if (i := bisect_right(starts, secret) - 1) >= 0 and secret < pieces[i].end}
     held |= {i for i, body in enumerate(files.items(), len(pieces)) if any(map(is_secret, body))}
-    spread = _Spread([*pieces, *file_pieces], {i for i, piece in enumerate(pieces) if _is_movable(piece, bodies)})
+    spread = _Spread(pieces, file_pieces, {i for i, piece in enumerate(pieces) if _is_movable(piece, bodies)})
     for i in sorted(held):
         spread.take(i)
     spread.follow()
@@ -539,7 +619,7 @@ def withhold(text: str, bodies: dict[str, str]) -> Carried:
     kept = {piece.name or "" for i, piece in enumerate(pieces) if piece.is_function and i not in spread.out}
     named = {r.piece.name for r in regions if r.piece and r.piece.source and _DEPENDS not in r.label}
     files |= {name: bodies[name] for name in always - kept - named if name in bodies}
-    lost = {spread.pieces[i].name or "" for i in spread.lost if spread.pieces[i].unit < 0 or spread.pieces[i].source}
+    lost = {spread.pieces[i].name or "" for i in spread.lost if i >= len(pieces) or pieces[i].source}
     dependent = [region for region in regions if _DEPENDS in region.label]
     return Carried(
         text=result,
@@ -553,31 +633,31 @@ def withhold(text: str, bodies: dict[str, str]) -> Carried:
 
 def _is_movable(piece: _Piece, bodies: dict[str, str]) -> bool:
     """Whether the piece is a function that works the same from a file, which fish only loads to call it."""
-    return piece.source is not None and piece.source == bodies.get(piece.name or "") and not piece.watches
+    return piece.source is not None and piece.source == bodies.get(piece.name or "") and not piece.on_event
 
 
 def _regions(text: str, spread: _Spread, secrets: list[int]) -> list[_Region]:
-    """What to replace, in order: whole units, single pieces on lines of their own, and comments with a secret."""
+    """What to replace, in order: groups of pieces, the rest of the file, and comments with a secret."""
 
     def why(start: int, end: int) -> str:
         i = bisect_left(secrets, start)
         return _SENSITIVE if i < len(secrets) and secrets[i] < end else _DEPENDS
 
     regions: list[_Region] = []
-    for unit, members in spread.units.items():
-        pieces = [spread.pieces[i] for i in members if i in spread.out]
-        if not pieces or not 0 <= unit < spread.rest:
-            continue
-        if all(piece.alone for piece in pieces):
-            for piece in pieces:
-                reason = why(*piece.lines)
-                label = _label(text, piece) if reason == _SENSITIVE else _LINE.format(reason)
-                regions.append(_Region(*piece.lines, label, piece))
-        else:
-            start, end = pieces[0].lines[0], pieces[-1].lines[1]
-            regions.append(_Region(start, end, _LINE.format(why(start, end))))
-    if spread.rest in spread.units:
-        start = spread.pieces[spread.units[spread.rest][0]].lines[0]
+    i = 0
+    while i < spread.rest:
+        last = spread.groups.get(i)
+        if last is not None:
+            piece = spread.pieces[i]
+            start, end = piece.lines[0], spread.pieces[last].lines[1]
+            reason = why(start, end)
+            single = piece if last == i else None
+            label = _label(text, single) if single and reason == _SENSITIVE else _LINE.format(reason)
+            regions.append(_Region(start, end, label, single))
+            i = last
+        i += 1
+    if spread.rest < len(spread.pieces) and spread.pieces[spread.rest].top >= 0:
+        start = spread.pieces[spread.rest].lines[0]
         regions.append(_Region(start, len(text), _REST.format(why(start, len(text)))))
 
     starts = [region.start for region in regions]

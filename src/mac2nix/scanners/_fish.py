@@ -79,6 +79,9 @@ _ESCAPED = {'"': re.compile(r'\\(["\\$\n])'), "'": re.compile(r"\\(['\\])")}
 _ANY = re.compile("")
 _USERINFO = re.compile(r"[^\s/:@]+:[^\s@]+@")  # name:password@host without a scheme
 _NAME_AND_PASSWORD = re.compile(r"\A(?!\d+:\d+\Z)[^\s:]+:(?!//).")
+# `me:$TOKEN` as written: in single quotes or after a backslash, `$` can be part of the password.
+_VARIABLE_PASSWORD = re.compile(rf"[^:'\\\0]*:\"?(?:{_VARREF})+\"?")
+_USER_OPTIONS = ("-u", "--user", "-U", "--proxy-user")
 _COOKIE_PAIR = re.compile("=")
 _NAMED_VALUE = re.compile(r"\w+=[^=]")
 _PATH_VALUE = re.compile(r"[\\\0'\"]*+[/~.]")
@@ -105,7 +108,7 @@ class _Tool:
 _CURL = _Tool(
     "AbcCdDeEFhHKmoPQrtTuUwxXyYz",
     {
-        **dict.fromkeys(("-u", "--user", "-U", "--proxy-user"), _ANY),
+        **dict.fromkeys(_USER_OPTIONS, _ANY),
         **dict.fromkeys(("-x", "--proxy", "--preproxy"), _USERINFO),
         **dict.fromkeys(("-b", "--cookie"), _COOKIE_PAIR),
     },
@@ -769,7 +772,8 @@ class _CommandRedactor:
         word = self.plain[i]
         option, offset = tool.option(word)
         secret = tool.secret.get(option)
-        if secret is None:
+        value = self.words[i if offset < len(word) else min(i + 1, self.last)]
+        if secret is None or (option in _USER_OPTIONS and _VARIABLE_PASSWORD.fullmatch(value)):
             return
         if offset < len(word):
             if secret.search(word[offset:]):

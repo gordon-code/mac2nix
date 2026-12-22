@@ -588,25 +588,6 @@ class TestWithholding:
         assert result.ported_functions == 1
         assert _SECRET not in result.rendered
 
-    @requires_fish
-    @pytest.mark.parametrize(
-        "source",
-        [
-            'string match -q "token: @@" nomatch\nand echo GUARDED\n',
-            "if true\n  fakecmd --password @@\n  or exit 3\n  echo GUARDED\nend\n",
-            "fakecmd --password @@\nor return\necho GUARDED\n",
-            "if not fakecmd --password @@\n  return\nend\necho GUARDED\n",
-            "if true\n  fakecmd --password @@\nelse if fakecmd --token @@\n  echo\nend\nand echo GUARDED\n",
-        ],
-    )
-    def test_withholding_does_not_run_what_the_withheld_part_guarded(self, source: str, tmp_path: Path) -> None:
-        source = source.replace("@@", _SECRET)
-        result, _scanned = _generated(tmp_path / "scan", source)
-
-        for text in (source, _carried(result.rendered)):
-            run = _run_fish("function fakecmd; return 1; end\n" + text, tmp_path)
-            assert "GUARDED" not in run.stdout
-
     def test_functions_in_the_withheld_rest_of_the_file_become_function_files(self, tmp_path: Path) -> None:
         source = f"cmd --password {_SECRET}\nor return\nfunction g\n  echo hi\nend\nif true\n  function h; end\nend\n"
 

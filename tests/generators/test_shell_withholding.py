@@ -91,6 +91,38 @@ def check(home: Path, config: str, functions: dict[str, str] | None = None) -> G
 
 # `@@` stands for a credential the redactor recognises by context, `%%` for one it recognises by shape.
 _GUARDS = [
+    'string match -q "token: @@" nomatch\nand echo DANGER\n',
+    "false --password @@\necho a | test $status -eq 0\nand echo DANGER\n",
+    "function ok; echo a | test $status -eq 0; end\nfalse --password @@\nok; and echo DANGER\n",
+    "false --password @@\ntrue &\nand echo DANGER\n",
+    "false --password @@\nsource /dev/null\nand echo DANGER\n",
+    "if true\n  false --password @@\n  or exit 3\n  echo DANGER\nend\n",
+    "false --password @@\nor return\necho DANGER\n",
+    "if not false --password @@\n  return\nend\necho DANGER\n",
+    "if true\n  false --password @@\nelse if false --token @@\n  echo\nend\nand echo DANGER\n",
+    "if begin\n    test -z %%\n  end\n  echo DANGER\nend\n",
+    "if false\n  echo a\nelse if begin\n    true\n    test -z %%\n  end\n  echo DANGER\nend\n",
+    "if true\n  echo a\nelse if echo a | false --password @@\n  echo DANGER\nend\n",
+    "if true\n  and false --password @@\n  echo DANGER\nend\n",
+    "if true\n  if begin\n      test -z %%\n      set -g x 1\n    end\n    echo DANGER\n  end\nend\n",
+    "for x in a b\n  test $x = a -a -n %%; and break\n  echo DANGER$x\nend\n",
+    "for x in a b\n  if test $x = b -a -n %%\n    continue\n  end\n  test $x = b; and echo DANGER\nend\n",
+    "for x in a b\n  if true\n    test -n %%; and eval break\n  end\n  echo DANGER\nend\n",
+    "if true\n  test -n %%; and exit\nend\necho DANGER\n",
+    "if true\n  if true\n    test -n %%\n    and exit\n  end\n  echo DANGER1\nend\necho DANGER2\n",
+    'for x in a b\n  test "$V" = ok; and test $x = b; and echo DANGER\n  set -g V ok\n  set -g V %%\nend\n',
+    'for x in 1 2\n  test "$V" = ok; and echo DANGER\n  set -g V ok\n  for y in 1\n    set -g V %%\n  end\nend\n',
+    "if true\n  set -g V %%\n  and false\nelse\n  echo DANGER\nend\n",
+    "if test -z %%\n  true\nelse\n  false --password @@\nend\nand echo DANGER\n",
+    "{ true; false --password @@ }\nand echo DANGER\n",
+    "while true\n  if true\n    test -n %%; and break\n  end\n  echo DANGER\n  break\nend\n",
+    "switch a\n  case a\n    false --password @@\n  case b\n    echo b\nend\nand echo DANGER\n",
+    "argparse 't/token=' -- --token @@\nset -q _flag_token; or echo DANGER\nset -q _flag_t; or echo DANGER\n",
+    "test -n %%; and argparse 'dry-run' -- --dry-run\nset -q _flag_dry_run; or echo DANGER\n",
+    "function h --on-variable 'V'; exit; end\ntest -n %%; and set -g V 1\necho DANGER\n",
+    'function h --on-variable="V"; exit; end\ntest -n %%; and set -g V 1\necho DANGER\n',
+    "function h -SvV; exit; end\ntest -n %%; and set -g V 1\necho DANGER\n",
+    "function h -Sv V; exit; end\ntest -n %%; and set -g V 1\necho DANGER\n",
     "if test -d /\n  false --password @@\nend\nand echo DANGER\n",
     "if test -d /\n  false --password @@\nend; and echo DANGER\n",
     "if test -d /\n  false --password @@\nend && echo DANGER\n",
@@ -285,6 +317,12 @@ def test_a_withheld_function_file_takes_along_what_calls_it(tmp_path: Path) -> N
             (1, 0),
             id="a-loop-that-would-not-end",
         ),
+        pytest.param(
+            "if true\n  echo a\n  curl -u me:@@ x; end\necho b\n",
+            f"{_LINE}\necho b\n",
+            (1, 0),
+            id="a-line-that-also-ends-the-block",
+        ),
     ],
 )
 def test_what_depends_on_a_withheld_part_goes_and_nothing_else(
@@ -294,6 +332,69 @@ def test_what_depends_on_a_withheld_part_goes_and_nothing_else(
 
     assert _files(result)["config"] == expected
     assert (result.withheld, result.dependent) == counts
+
+
+_INTERACTIVE = """\
+set -gx EDITOR nvim
+if status is-interactive
+    set -g fish_greeting
+    alias ll 'eza -l'
+@@
+    abbr -a gs 'git status'
+    starship init fish | source
+    if not set -q TMUX
+        exec tmux new -A -s main
+    end
+end
+fish_add_path ~/bin
+"""
+
+
+@requires_fish
+@pytest.mark.parametrize(
+    ("statement", "left"),
+    [
+        ("    set -gx OPENAI_API_KEY @@", f"    {_LINE}: set OPENAI_API_KEY"),
+        ("    set -q OPENAI_API_KEY; or set -gx OPENAI_API_KEY @@", f"    {_LINE}"),
+        ("    type -q op; and set -gx OP_TOKEN @@", f"    {_LINE}"),
+        ("    type -q op\n    and set -gx OP_TOKEN @@\n    or echo no", f"    {_LINE}"),
+        ("    if not set -q API_KEY\n        set -gx API_KEY @@\n    end", None),
+        ("    if type -q op; set -gx API_KEY @@; end", f"    {_LINE}"),
+        ("    if curl -u me:@@ x\n        echo a\n    else\n        echo b\n    end", f"    {_LINE}"),
+        ("    for x in 1 2\n        curl -u me:@@ x$x; and echo a\n    end", None),
+        ("    begin\n        curl -u me:@@ x\n    end\n    and echo a", f"    {_LINE}"),
+        ('    curl -u me:@@ x | read -g X\n    test -n "$X"; and echo a', f"    {_LINE}\n    {_DEPENDS}"),
+        (
+            "    set -gx GITHUB_TOKEN @@\n    if set -q GITHUB_TOKEN\n        gh auth setup-git\n    end",
+            f"    {_LINE}: set GITHUB_TOKEN\n    {_DEPENDS}",
+        ),
+        ("    if true\n        # note\n        curl -u me:@@ x\n    end", None),
+    ],
+)
+def test_only_the_statement_goes_from_an_interactive_block(statement: str, left: str | None, tmp_path: Path) -> None:
+    result = generate_shell(scan_fish(tmp_path, _INTERACTIVE.replace("@@", statement).replace("@@", _SECRET)))
+
+    config = _files(result)["config"]
+    before, after = _INTERACTIVE.split("@@")
+    assert config.startswith(before)
+    assert config.endswith(after)
+    if left is not None:
+        assert config == before + left + after
+    else:  # an inner block stays, with a comment for its statement
+        assert config.count("# mac2nix:") == 1
+        assert len(config.splitlines()) == len(_INTERACTIVE.replace("@@", statement).splitlines())
+    assert fish_accepts(config, tmp_path)
+
+
+@requires_fish
+@pytest.mark.parametrize("block", ["if true\n@\nend", "if true\n@\nelse\n@\nend", "begin\n@\nend", "{\n@\n}"])
+def test_a_block_may_be_left_with_only_comments(block: str, tmp_path: Path) -> None:
+    config = block.replace("@", "  true --password @@").replace("@@", _SECRET) + "\necho a\n"
+
+    result = generate_shell(scan_fish(tmp_path, config))
+
+    assert _files(result)["config"] == block.replace("@", f"  {_LINE}") + "\necho a\n"
+    assert fish_accepts(_files(result)["config"], tmp_path)
 
 
 def test_a_function_that_calls_something_withheld_is_named_in_a_note(tmp_path: Path) -> None:
@@ -306,13 +407,20 @@ def test_a_function_that_calls_something_withheld_is_named_in_a_note(tmp_path: P
     assert (result.ported_functions, result.withheld, result.dependent) == (0, 1, 1)
 
 
-def test_an_on_variable_function_in_the_rest_of_the_file_does_not_become_a_file(tmp_path: Path) -> None:
-    """Fish only loads a function file when the function is called, so nothing would run it."""
-    config = "cmd --password @@; or exit\nfunction h --on-variable V; echo; end\nfunction g; echo; end\n"
+@pytest.mark.parametrize(
+    "option",
+    [
+        *["--on-variable V", "--on-event fish_prompt", "--on-event=fish_prompt", "'--on-event' x", "--on-signal USR1"],
+        *["--on-job-exit 1", "--on-process-exit 1", "-v V", "-e x", "-ex", "-Se x", "-s USR1", "-j 1", "-p 1"],
+    ],
+)
+def test_a_function_that_an_event_calls_does_not_become_a_file(option: str, tmp_path: Path) -> None:
+    """Fish only loads a function file when the function is called, so no event would run it."""
+    config = f"cmd --password @@; or exit\nfunction h {option}; echo; end\nfunction g -d event -a e; echo; end\n"
 
     result = generate_shell(scan_fish(tmp_path, config.replace("@@", _SECRET)))
 
-    assert _files(result) == {"config": _REST.format("sensitive") + "\n", "g": "function g; echo; end\n"}
+    assert _files(result) == {"config": _REST.format("sensitive") + "\n", "g": "function g -d event -a e; echo; end\n"}
     assert "# not ported: [depends on a withheld part] function h\n" in result.rendered
 
 
@@ -483,6 +591,13 @@ class ConfigMaker:
             lambda: f"begin{between}{body}{end}",
             lambda: f"{{{between}{body}{between}}}",
             lambda: f"for i in 1 2{between}{body}{end}",
+            lambda: (
+                f"for i in 1 2{between}{body}{between}{self.guard()}; {self.one('and', 'or')} "
+                f"{self.one('break', 'continue')}{between}{self.echo()}{end}"
+            ),
+            lambda: f"if begin\n{body}\nend\n{self.echo()}\nend",
+            lambda: self.interactive(depth),
+            lambda: self.interactive(depth),
             lambda: f"while {self.guard()}{between}{body}{between}break{end}",
             lambda: (
                 f"switch \"${self.variable()}\"{between}case ''{between}{body}{between}case '*'"
@@ -492,6 +607,26 @@ class ConfigMaker:
             lambda: self.function(f"f2 --on-variable {self.variable()}", 1, between),
         )
 
+    def interactive(self, depth: int) -> str:
+        """A block like `if status is-interactive`: many statements, some with a secret and some that use it."""
+        variable = self.variable()
+        lines = [
+            self.one(
+                self.echo,
+                self.echo,
+                lambda: f"alias {self.one('a0', 'a1')} '{self.guard()}'",
+                lambda: f"{self.guard()}; {self.one('and', 'or')} {self.secret()}",
+                lambda: f"set -q {variable}; or {self.secret()}",
+                lambda: f"if set -q {variable}\n{self.simple()}\nend",
+                lambda: f"if not set -q {variable}\n{self.secret()}\nend",
+                lambda: f"echo D | {self.guard().removeprefix('not ')}",
+                lambda: f"if {self.guard()}\n{self.leave()}\nend",
+                lambda: self.statement(depth - 1),
+            )
+            for _ in range(self.rng.randint(3, 7))
+        ]
+        return "\n".join([f"if {self.one('true', 'true', self.guard)}", *lines, "end"])
+
     def statement(self, depth: int) -> str:
         if depth <= 0 or self.rng.random() < 0.45:
             text = self.simple()
@@ -499,6 +634,8 @@ class ConfigMaker:
             text = self.guard() + self.joint() + self.one(self.echo, self.leave)
         else:
             text = self.block(depth)
+        if self.rng.random() < 0.05:
+            text = f"true &\n{text}"
         if self.rng.random() < 0.08:
             text = f"# token: {_SECRET}\n{text}" if self.secrets else f"# note\n{text}"
         while self.rng.random() < 0.2:
@@ -506,7 +643,8 @@ class ConfigMaker:
         return text
 
     def config(self) -> str:
-        parts = [self.statement(3) for _ in range(self.rng.randint(2, 6))]
+        parts = [self.statement(3) for _ in range(self.rng.randint(1, 5))]
+        parts.insert(self.rng.randint(0, len(parts)), self.interactive(2))
         if self.rng.random() < 0.6:
             parts.insert(0, self.function(self.one("f0", "f1"), 1))
         return "".join(part + self.one("\n", "\n", "\n", "\n", "; ") for part in parts).rstrip("; ") + "\n"
