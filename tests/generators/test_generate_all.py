@@ -10,9 +10,13 @@ import pytest
 
 from mac2nix.generators import GenerateError, generate_all
 from mac2nix.models.preferences import PreferencesDomain, PreferencesResult
+from mac2nix.models.services import ShellConfig
 from mac2nix.models.system import SystemConfig
 from mac2nix.models.system_state import SystemState
 from tests._generate_helpers import _register_fake_host
+
+# Fake credential, assembled so no source line is shaped like a real one.
+_TOKEN = "gh" + "p_" + "A1b2C3d4E5f6G7h8"
 
 
 def _state(*, preferences: PreferencesResult | None, system: SystemConfig | None) -> SystemState:
@@ -276,3 +280,129 @@ class TestGenerateAllWallpaperAsset:
         asset_path = host_dir / "assets" / "wallpaper.jpg"
         assert asset_path.is_file()
         assert asset_path.read_bytes() == _JPEG_MAGIC
+
+
+def _fish_shell() -> ShellConfig:
+    return ShellConfig(
+        shell_type="fish",
+        config_source="set -gx EDITOR nvim\n",
+        function_bodies={
+            "greet": "function greet\n  echo hi\nend\n",
+            "leaky": f"function leaky\n  echo {_TOKEN}\nend\n",
+        },
+    )
+
+
+def _shell_state(shell: ShellConfig | None) -> SystemState:
+    state = _full_state()
+    return state.model_copy(update={"shell": shell})
+
+
+class TestGenerateAllShell:
+    def test_both_domains_are_written_and_imported(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+
+        result = generate_all(_shell_state(_fish_shell()), output_dir, "myhost", {"preferences", "shell"})
+
+        assert result.ran == {"preferences", "shell"}
+        assert result.skipped == {}
+        assert result.unrecognized == frozenset()
+        assert result.shell is not None
+        assert (result.shell.ported_functions, result.shell.withheld) == (1, 1)
+        assert (host_dir / "shell.nix").read_text() == result.shell.rendered
+        imports = (host_dir / "configuration.nix").read_text()
+        assert "./preferences.nix" in imports
+        assert "./shell.nix" in imports
+
+    def test_shell_alone_does_not_write_preferences(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+
+        result = generate_all(_shell_state(_fish_shell()), output_dir, "myhost", {"shell"})
+
+        assert result.ran == {"shell"}
+        assert (host_dir / "shell.nix").is_file()
+        assert not (host_dir / "preferences.nix").exists()
+        assert "./shell.nix" in (host_dir / "configuration.nix").read_text()
+        assert "./preferences.nix" not in (host_dir / "configuration.nix").read_text()
+
+    def test_unscanned_shell_skips_only_shell(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+
+        result = generate_all(_shell_state(None), output_dir, "myhost", {"preferences", "shell"})
+
+        assert result.ran == {"preferences"}
+        assert result.skipped == {"shell": "not scanned"}
+        assert result.shell is None
+        assert (host_dir / "preferences.nix").is_file()
+        assert not (host_dir / "shell.nix").exists()
+
+    @pytest.mark.parametrize("shell_type", ["zsh", "bash"])
+    def test_a_login_shell_other_than_fish_is_skipped_with_the_reason(self, tmp_path: Path, shell_type: str) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+
+        result = generate_all(_shell_state(ShellConfig(shell_type=shell_type)), output_dir, "myhost", {"shell"})
+
+        assert result.ran == set()
+        assert shell_type in result.skipped["shell"]
+        assert "only fish is ported" in result.skipped["shell"]
+        assert not (host_dir / "shell.nix").exists()
+
+    @pytest.mark.parametrize("shell", [None, ShellConfig(shell_type="zsh"), ShellConfig(shell_type="fish")])
+    def test_a_skip_says_that_an_earlier_shell_nix_is_still_imported(
+        self, tmp_path: Path, shell: ShellConfig | None
+    ) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+        generate_all(_shell_state(_fish_shell()), output_dir, "myhost", {"shell"})
+
+        result = generate_all(_shell_state(shell), output_dir, "myhost", {"shell"})
+
+        assert result.skipped["shell"].endswith("; the shell.nix from an earlier run is still imported")
+        assert "./shell.nix" in (host_dir / "configuration.nix").read_text()
+
+    def test_a_scan_from_before_source_capture_is_skipped(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+        old_scan = ShellConfig.model_validate({"shell_type": "fish", "aliases": {"ll": "ls"}})
+
+        result = generate_all(_shell_state(old_scan), output_dir, "myhost", {"shell"})
+
+        assert result.ran == set()
+        assert "predates" in result.skipped["shell"]
+        assert "mac2nix scan" in result.skipped["shell"]
+        assert not (host_dir / "shell.nix").exists()
+
+    def test_a_scan_file_round_trip_keeps_the_source_capture_marker(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        _register_fake_host(output_dir, "myhost")
+        scan_file = tmp_path / "scan.json"
+        _shell_state(ShellConfig(shell_type="fish")).to_json(scan_file)
+
+        result = generate_all(SystemState.from_json(scan_file), output_dir, "myhost", {"shell"})
+
+        assert result.ran == {"shell"}
+
+    def test_repeat_with_no_domains_keeps_both_imports(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+        generate_all(_shell_state(_fish_shell()), output_dir, "myhost", {"preferences", "shell"})
+
+        result = generate_all(_shell_state(_fish_shell()), output_dir, "myhost", set())
+
+        assert result.ran == set()
+        config_content = (host_dir / "configuration.nix").read_text()
+        assert "./preferences.nix" in config_content
+        assert "./shell.nix" in config_content
+
+    def test_unrecognized_domain_is_reported_alongside_a_known_one(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        _register_fake_host(output_dir, "myhost")
+
+        result = generate_all(_shell_state(_fish_shell()), output_dir, "myhost", {"shell", "bogus"})
+
+        assert result.ran == {"shell"}
+        assert result.unrecognized == frozenset({"bogus"})

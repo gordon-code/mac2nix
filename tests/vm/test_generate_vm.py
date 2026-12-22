@@ -1,5 +1,6 @@
-"""Real VM-based apply-and-verify: switch a generated preferences.nix inside an
-actual VM, confirm the real result matches the scan.
+"""Real VM-based apply-and-verify: switch a generated preferences.nix and shell.nix
+inside an actual VM, confirm the real result matches the scan and that the
+system's own fish loads the generated shell configuration.
 
 Marked `nix_vm` (skips only if `tart` is unavailable, otherwise must run to
 completion and pass). `nix build` (test_generate_integration.py) proves the
@@ -26,13 +27,66 @@ from mac2nix.generators.scaffold import add_host, init_framework
 from mac2nix.vm._utils import VMError
 from mac2nix.vm.manager import TartVMManager
 from mac2nix.vm.validator import Validator, compute_fidelity
-from tests.generators.test_generate_integration import _realistic_state
+from tests.generators.test_generate_integration import (
+    PATH_LINES_EXPECTED,
+    PATH_LINES_IN_ORDER,
+    _realistic_state,
+    realistic_shell,
+)
 from tests.vm.test_scaffold_vm import _copy_age_key_to_vm
 
 pytestmark = pytest.mark.nix_vm
 
 _HOSTNAME = "mac2nix-generate-vm-test"
 _VM_USERNAME = "admin"
+_VM_FISH = "/run/current-system/sw/bin/fish"
+_VM_BIN_DIR = f"/Users/{_VM_USERNAME}/.mac2nix-test-bin"
+
+# A clean login shell of the switched system's own fish, as a new terminal would start one.
+_LOGIN_FISH_SCRIPT = "\n".join(
+    [
+        "echo EDITOR=$EDITOR",
+        "echo DERIVED=$MAC2NIX_TEST_DERIVED",
+        "echo GREETING=$MAC2NIX_TEST_GREETING",
+        "echo OS=$MAC2NIX_TEST_OS",
+        "echo CONDITION=$MAC2NIX_TEST_CONDITION",
+        f"echo PATH_LINES=(string join : {PATH_LINES_IN_ORDER})",
+        f"contains -- {_VM_BIN_DIR} $fish_user_paths; and echo USER_PATH=present",
+        "abbr --query mac2nix_gs; and echo ABBR=defined",
+        "mac2nix_say hi",
+        "mac2nix_greet world",
+        "mac2nix_filed x",
+        "echo SOURCED=$__fish_nix_darwin_interactive_config_sourced",
+        "mac2nix_broken 2>/dev/null; echo AFTER_BROKEN=reached",
+        "functions -q mac2nix_leaky; or echo WITHHELD=absent",
+    ]
+)
+_LOGIN_FISH_COMMAND = [
+    "env",
+    "-i",
+    f"HOME=/Users/{_VM_USERNAME}",
+    f"USER={_VM_USERNAME}",
+    "TERM=xterm-256color",
+    _VM_FISH,
+    "-lic",
+    _LOGIN_FISH_SCRIPT,
+]
+_EXPECTED_FISH_LINES = [
+    "EDITOR=nvim",
+    "DERIVED=/opt/mac2nix/derived",
+    "GREETING=hello world",
+    "OS=darwin",
+    "CONDITION=met",
+    PATH_LINES_EXPECTED,
+    "USER_PATH=present",
+    "ABBR=defined",
+    "said hi",
+    "hello world",
+    "filed x",
+    "SOURCED=1",
+    "AFTER_BROKEN=reached",
+    "WITHHELD=absent",
+]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -90,9 +144,9 @@ def test_generate_switches_and_matches_scan(
     init_framework(output_dir)
     add_host(output_dir, _HOSTNAME, _VM_USERNAME, confirm_backup=lambda _fingerprint: True)
 
-    source_state = _realistic_state()
-    gen_result = generate_all(source_state, output_dir, _HOSTNAME, {"preferences"})
-    assert gen_result.ran == {"preferences"}
+    source_state = _realistic_state(realistic_shell(_VM_BIN_DIR, malformed_function=True))
+    gen_result = generate_all(source_state, output_dir, _HOSTNAME, {"preferences", "shell"})
+    assert gen_result.ran == {"preferences", "shell"}
 
     local_key_path = _fake_age_key_path(_VM_USERNAME)
     validator = Validator(nix_darwin_vm, mac2nix_source=str(_REPO_ROOT))
@@ -124,9 +178,16 @@ def test_generate_switches_and_matches_scan(
         if not ok:
             raise VMError(f"nix-darwin switch failed:\nstdout:\n{out}\nstderr:\n{err}")
 
-        return await _retry_transient(validator._scan_vm), err
+        ok, _out, err_mkdir = await _exec_with_retry(nix_darwin_vm, ["mkdir", "-p", _VM_BIN_DIR])
+        if not ok:
+            raise VMError(f"Failed to create {_VM_BIN_DIR}: {err_mkdir.strip()}")
 
-    vm_state, switch_err = asyncio.run(_run())
+        fish_run = await _exec_with_retry(nix_darwin_vm, _LOGIN_FISH_COMMAND, timeout=60)
+        shells_run = await _exec_with_retry(nix_darwin_vm, ["cat", "/etc/shells"])
+
+        return await _retry_transient(validator._scan_vm), err, fish_run, shells_run
+
+    vm_state, switch_err, fish_run, shells_run = asyncio.run(_run())
 
     # Step 14 regression test: this PR's own UAT already found once, for
     # real, that nix-darwin's native `power.restartAfterPowerFailure`
@@ -161,6 +222,20 @@ def test_generate_switches_and_matches_scan(
     report = compute_fidelity(source_state, vm_state)
     assert "system" in report.domain_scores
     assert "preferences" in report.domain_scores
+
+    # The login shell of the VM user is not fish, so the re-scan says nothing about the generated
+    # configuration; the shell is judged by running the system's fish below.
+    assert vm_state.shell is not None
+
+    fish_ok, fish_out, fish_err = fish_run
+    assert fish_ok, f"fish failed:\nstdout:\n{fish_out}\nstderr:\n{fish_err}"
+    fish_lines = fish_out.splitlines()
+    for expected in _EXPECTED_FISH_LINES:
+        assert expected in fish_lines, f"{expected!r} missing from fish output:\n{fish_out}\nstderr:\n{fish_err}"
+
+    shells_ok, shells_out, _shells_err = shells_run
+    assert shells_ok
+    assert _VM_FISH in shells_out.splitlines()
 
     assert vm_state.preferences is not None
     vm_dock = next((d for d in vm_state.preferences.domains if d.domain_name == "com.apple.dock"), None)

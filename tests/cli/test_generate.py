@@ -5,12 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from click.testing import CliRunner
 
 from mac2nix.cli import main
 from mac2nix.generators import GenerateResult
 from mac2nix.generators.scaffold import init_framework
 from mac2nix.models.preferences import PreferencesDomain, PreferencesResult
+from mac2nix.models.services import ShellConfig
 from mac2nix.models.system import SystemConfig
 from mac2nix.models.system_state import SystemState
 from tests._generate_helpers import _register_fake_host
@@ -298,3 +300,112 @@ class TestGenerateCommand:
 
         assert result.exit_code == 0, result.output
         assert "Unrecognized (not generated): future_domain" in result.output
+
+
+# Fake credential, assembled so no source line is shaped like a real one.
+_TOKEN = "gh" + "p_" + "A1b2C3d4E5f6G7h8"
+
+
+def _write_shell_scan_file(path: Path, shell: ShellConfig | None) -> None:
+    domains = [PreferencesDomain(domain_name="com.apple.dock", keys={"tilesize": 48})]
+    SystemState(
+        hostname="h",
+        macos_version="26.0",
+        architecture="arm64",
+        preferences=PreferencesResult(domains=domains),
+        system=SystemConfig(hostname="h"),
+        shell=shell,
+    ).to_json(path)
+
+
+def _fish_shell() -> ShellConfig:
+    return ShellConfig(
+        shell_type="fish",
+        config_source=f"echo ok\nset -gx API_TOKEN {_TOKEN}\n",
+        function_bodies={"greet": "function greet\nend\n", "leaky": f"function leaky\n  echo {_TOKEN}\nend\n"},
+    )
+
+
+def _run_generate(tmp_path: Path, shell: ShellConfig | None, *extra: str):
+    output_dir = tmp_path / "repo"
+    init_framework(output_dir)
+    host_dir = _register_fake_host(output_dir, "myhost")
+    scan_file = tmp_path / "scan.json"
+    _write_shell_scan_file(scan_file, shell)
+    result = CliRunner().invoke(
+        main, ["generate", str(output_dir), "--hostname", "myhost", "--scan-file", str(scan_file), *extra]
+    )
+    return result, host_dir
+
+
+class TestGenerateShellDomain:
+    def test_default_domains_generate_preferences_and_shell(self, tmp_path: Path) -> None:
+        result, host_dir = _run_generate(tmp_path, _fish_shell())
+
+        assert result.exit_code == 0, result.output
+        assert (host_dir / "preferences.nix").is_file()
+        assert (host_dir / "shell.nix").is_file()
+        assert "Generated: preferences, shell" in result.output
+
+    def test_summary_prints_counts_and_review_advice(self, tmp_path: Path) -> None:
+        result, _host_dir = _run_generate(tmp_path, _fish_shell())
+
+        assert "Shell: ported 1 function(s), withheld 2 sensitive item(s)." in result.output
+        assert "Review shell.nix before committing or pushing it." in result.output
+        assert _TOKEN not in result.output
+
+    @pytest.mark.parametrize("domains", ["shell", "preferences,shell", "shell, preferences"])
+    def test_shell_domain_can_be_requested(self, tmp_path: Path, domains: str) -> None:
+        result, host_dir = _run_generate(tmp_path, _fish_shell(), "--domains", domains)
+
+        assert result.exit_code == 0, result.output
+        assert (host_dir / "shell.nix").is_file()
+        assert (host_dir / "preferences.nix").is_file() is ("preferences" in domains)
+
+    def test_preferences_only_prints_no_shell_summary(self, tmp_path: Path) -> None:
+        result, host_dir = _run_generate(tmp_path, _fish_shell(), "--domains", "preferences")
+
+        assert result.exit_code == 0, result.output
+        assert "Shell:" not in result.output
+        assert not (host_dir / "shell.nix").exists()
+
+    def test_homebrew_is_still_rejected_and_the_allowed_domains_are_listed(self, tmp_path: Path) -> None:
+        result, host_dir = _run_generate(tmp_path, _fish_shell(), "--domains", "preferences,shell,homebrew")
+
+        assert result.exit_code != 0
+        assert "homebrew" in result.output
+        assert "preferences, shell" in result.output
+        assert not (host_dir / "preferences.nix").exists()
+        assert not (host_dir / "shell.nix").exists()
+
+    @pytest.mark.parametrize("content", ['{"hostname": "h", "shell": {"config_source": ["%s"]}}', "{%s"])
+    def test_a_rejected_scan_file_is_explained_without_its_values(self, tmp_path: Path, content: str) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        _register_fake_host(output_dir, "myhost")
+        scan_file = tmp_path / "scan.json"
+        scan_file.write_text(content % _TOKEN)
+
+        result = CliRunner().invoke(
+            main, ["generate", str(output_dir), "--hostname", "myhost", "--scan-file", str(scan_file)]
+        )
+
+        assert result.exit_code != 0
+        assert "Failed to load scan file: " in result.output
+        assert ("shell.config_source: Input should be a valid string" in result.output) is ("shell" in content)
+        assert _TOKEN not in result.output
+
+    def test_a_login_shell_other_than_fish_is_skipped_with_the_reason(self, tmp_path: Path) -> None:
+        result, host_dir = _run_generate(tmp_path, ShellConfig(shell_type="zsh"))
+
+        assert result.exit_code == 0, result.output
+        assert "Generated: preferences" in result.output
+        assert "Skipped shell: only fish is ported; the scanned login shell is zsh" in result.output
+        assert "Shell:" not in result.output
+        assert not (host_dir / "shell.nix").exists()
+
+    def test_a_scan_without_a_shell_prints_the_skip_reason(self, tmp_path: Path) -> None:
+        result, _host_dir = _run_generate(tmp_path, None)
+
+        assert result.exit_code == 0, result.output
+        assert "Skipped shell: not scanned" in result.output
