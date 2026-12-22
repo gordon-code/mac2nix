@@ -46,14 +46,17 @@ by a comment; review it before committing or pushing it) — updating
 supports `--domains` to select which domains to generate. The default is
 `preferences,shell`; use `--domains shell` for the shell only.
 
-Anything `generate` can't apply automatically shows up as a `# not automated:`
-comment in the generated file, prefixed with why: `[sensitive]` (a value
+Anything `generate` can't apply automatically shows up as a comment in the
+generated file. In `preferences.nix` it is a `# not automated:` comment
+prefixed with why: `[sensitive]` (a value
 that's deliberately never captured), `[coverage gap]` (no nix-darwin option
 exists yet), `[hardware-dependent]` (the target machine's support for the
 setting can't be known until activation time), or `[out of scope]` (outside
 this generator's current scope). Review these and apply them manually where
 needed. Before the first switch with a generated `shell.nix`, follow
-[docs/runbooks/shell-verification.md](docs/runbooks/shell-verification.md).
+[docs/runbooks/shell-verification.md](docs/runbooks/shell-verification.md),
+which also explains the comments in that file and how to keep the switch from
+uninstalling Homebrew packages the flake doesn't list.
 
 ## License
 
