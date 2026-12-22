@@ -309,7 +309,8 @@ SENSITIVE_VALUE_RE = re.compile(
 )
 
 # Credential shapes recognisable without a key name. Possessive quantifiers keep matching linear;
-# the character classes never include quotes, `;` or whitespace, so a match cannot swallow shell syntax.
+# the character classes never include quotes, `;` or whitespace, so a match cannot swallow shell syntax. A `;` only
+# counts where it is quoted or escaped.
 SENSITIVE_VALUE_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:"
     r"gh[opsur]_[A-Za-z0-9]{6,}+"
@@ -331,11 +332,16 @@ SENSITIVE_VALUE_PREFIX_RE = re.compile(
     r"|hv[sbr]\.[A-Za-z0-9_-]{20,}+"
     r"|discord(?:app)?\.com/api/(?:v[0-9]++/)?webhooks/[0-9]++/[A-Za-z0-9_-]{8,}+"
     r"|AGE-SECRET-KEY-[A-Z0-9]{20,}+"
+    r"|bot[0-9]{5,}+:[A-Za-z0-9_-]{20,}+"  # the path of a Telegram bot URL
+    r"|(?<=[?&])sig=[A-Za-z0-9%+/=_-]{6,}+"  # Azure shared access signature
     r"|(?i:bearer)[ \t]++(?=[A-Za-z._~+/=-]{0,64}[0-9])[A-Za-z0-9._~+/=-]{8,}+"
     r")"
     r"|-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"
     r"|(?<=://)[^\s/:@'\";(\[?<]*+:(?!\$)[^\s/@'\";]++(?=@)"
     r"|(?<=://)(?!\$)[^\s/:@'\";]{20,}+(?=@)"
+    # mount_smbfs //me:pw@host, '//DOMAIN;me:pw@host' or //DOMAIN\;me:pw@host
+    r"|(?:(?<=\A//)|(?<=[\s'\"=(]//))(?:(?<=['\"]//)[^\s/:@'\";(\[?<]++;|[^\s/:@'\";(\[?<\\]++\\;)?"
+    r"[^\s/:@'\";(\[?<]*+:(?!\$)[^\s/@'\";]++(?=@)"
 )
 
 # A private key from its first line to its last, or to the end of the text when it has no last line.
@@ -380,8 +386,11 @@ def contains_sensitive_pattern(text: str) -> bool:
 # Shell names are judged word by word (`API_KEY` and `apiKey` are both "api", "key"). The first
 # set counts as a whole word, the parts anywhere in a word (GITHUBTOKEN), the endings at its end
 # (APIKEY, DBPASS). `pwd` counts only at the end of a longer name: elsewhere it is the directory.
-_SECRET_WORDS = frozenset({"bearer", "cred", "creds", "pw"})
-_SECRET_PARTS = ("token", "secret", "password", "passwd", "passphrase", "passcode", "credential", "apikey", "auth")
+_SECRET_WORDS = frozenset({"bearer", "cred", "creds", "jwt", "pw"})
+_SECRET_PARTS = (
+    *("token", "secret", "password", "passwd", "pswd", "passphrase", "passcode"),
+    *("credential", "apikey", "auth"),
+)
 _SECRET_ENDINGS = ("key", "pass")
 _SECRET_LAST_WORD_RE = re.compile(r"(?:\w pat|\bg(?:h|it|ithub|itlab)pat|\wpwd|\w pwd)[0-9]*$")
 # Words with an everyday meaning as well (`set session main`): they need a value that looks like a token.

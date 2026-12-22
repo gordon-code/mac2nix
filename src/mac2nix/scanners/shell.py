@@ -33,7 +33,7 @@ _RC_FILES: dict[str, list[str]] = {
     "bash": [".bashrc", ".bash_profile", ".profile"],
 }
 
-_MAX_SOURCE_BYTES = 256 * 1024
+_MAX_SOURCE_BYTES = 256 * 1024  # of a fish file, whose text is kept
 
 _ALIAS_PATTERN = re.compile(r"^alias\s+(\S+?)=(.+)$")
 _SENSITIVE_PARTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
@@ -67,13 +67,13 @@ class _ParsedShellData:
     dynamic_commands: list[str] = field(default_factory=list)
 
 
-def _read_text(path: Path) -> str | None:
-    """Read a regular file of bounded size as text; None when unreadable. Warnings never carry content."""
+def _read_text(path: Path, max_bytes: int | None = None) -> str | None:
+    """Read a regular file as text; None when unreadable or over *max_bytes*. Warnings never carry content."""
     try:
         if not path.is_file():
             return None
-        if path.stat().st_size > _MAX_SOURCE_BYTES:
-            logger.warning("Skipping shell config over %d bytes: %s", _MAX_SOURCE_BYTES, path)
+        if max_bytes is not None and path.stat().st_size > max_bytes:
+            logger.warning("Skipping shell config over %d bytes: %s", max_bytes, path)
             return None
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
@@ -194,8 +194,12 @@ class ShellScanner(BaseScannerPlugin):
                 for func_file in func_files:
                     if func_file.stem not in parsed.functions:
                         parsed.functions.append(func_file.stem)
-                    if func_file.stem not in parsed.always_defined and (source := _read_text(func_file)) is not None:
-                        parsed.function_bodies[func_file.stem] = redact_fish_source(source)
+                    if func_file.stem in parsed.always_defined:
+                        continue
+                    if (source := _read_text(func_file, _MAX_SOURCE_BYTES)) is not None:
+                        # The last newline tells a file from the same definition captured out of config.fish.
+                        body = redact_fish_source(source)
+                        parsed.function_bodies[func_file.stem] = body if body.endswith("\n") else body + "\n"
 
         # Scan conf.d and completions directories
         conf_d_files = self._scan_conf_d(home, shell_type)
@@ -297,7 +301,7 @@ class ShellScanner(BaseScannerPlugin):
         home: Path,
         seen_files: set[Path],
     ) -> None:
-        content = _read_text(rc_path)
+        content = _read_text(rc_path, _MAX_SOURCE_BYTES if shell_type == "fish" else None)
         if content is None:
             return
         if shell_type == "fish":
@@ -309,8 +313,8 @@ class ShellScanner(BaseScannerPlugin):
 
     @staticmethod
     def _config_lines(content: str) -> Iterator[str]:
-        """Yield stripped, non-blank, non-comment lines (split on LF only)."""
-        for raw_line in normalize_text(content).split("\n"):
+        """Yield stripped, non-blank, non-comment lines."""
+        for raw_line in content.splitlines():
             stripped = raw_line.strip()
             if stripped and not stripped.startswith("#"):
                 yield stripped
@@ -341,7 +345,7 @@ class ShellScanner(BaseScannerPlugin):
         parsed.sourced_files.append(resolved)
 
         # Parse the sourced file for aliases/env vars (one level — no recursive sourcing)
-        content = _read_text(resolved)
+        content = _read_text(resolved, _MAX_SOURCE_BYTES if shell_type == "fish" else None)
         if content is None:
             return
         if shell_type == "fish":

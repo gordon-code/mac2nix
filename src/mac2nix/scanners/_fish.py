@@ -339,7 +339,7 @@ def tokenize(text: str, start: int, end: int, *, prose: bool = False) -> tuple[l
             if op != "\n" or commands:
                 previous_op = op
         else:
-            at_head = not current.words and (i + 1 >= end or text[i + 1] in " \t\n") and char == "{"
+            at_head = not current.words and (i + 1 >= end or text[i + 1] in " \t\n;#") and char == "{"
             word_end, unclosed = (i + 1, False) if at_head else scanner.scan(i, current)
             current.words.append((i, word_end))
             i = word_end
@@ -434,9 +434,14 @@ def function_header(words: list[str]) -> str | None:
     return name
 
 
+def past_prefix(words: list[str]) -> int:
+    """Index of the command word after any VAR=x, and/or/not/time, command/builtin, `if`, `begin` etc."""
+    return _skip(words, _BLOCK_PREFIX)
+
+
 def head(words: list[str], *, past_blocks: bool = False) -> str:
-    """The command word after any and/or/not/time, quotes removed; *past_blocks* also skips `if`, `begin` etc."""
-    i = _skip(words, _BLOCK_PREFIX if past_blocks else _DECORATORS)
+    """The command word after any and/or/not/time, quotes removed; *past_blocks* goes on to `past_prefix`."""
+    i = past_prefix(words) if past_blocks else _skip(words, _DECORATORS)
     return _plain(words[i]) if i < len(words) else ""
 
 

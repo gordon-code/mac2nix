@@ -14,23 +14,25 @@ from typing import Any
 
 import pytest
 
+from mac2nix.generators import _fish_withhold
 from mac2nix.generators import shell as shell_generator
 from mac2nix.generators.shell import _SHELL_INIT, GenerateShellResult, generate_shell
 from mac2nix.mappings.classifier import FISH_CONFIG_DESTINATION, ClassificationResult, ClassificationTier
 from mac2nix.models.services import ShellConfig, ShellFramework
-from mac2nix.scanners._fish import normalize_text
+from mac2nix.scanners._fish import function_blocks, normalize_text, redact_fish_source
+from mac2nix.scanners._utils import REDACTED
 from mac2nix.scanners.shell import _MAX_SOURCE_BYTES
-from tests.scanners.test_fish import (
-    _CONTEXTS,
-    _FISH,
-    _LEAKS,
-    _TOKEN_SHAPES,
+from tests.fish_helpers import (
+    CONTEXTS,
+    FISH,
+    LEAKS,
     TIME_LIMIT,
-    _fish_accepts,
-    _requires_fish,
+    TOKEN_SHAPES,
     fill,
+    fish_accepts,
+    requires_fish,
+    scan_fish,
 )
-from tests.scanners.test_shell import _scan_fish
 
 # Fake credential body, split so no source line is shaped like a real secret.
 _SECRET = "hunter" + "2zz"
@@ -127,15 +129,15 @@ def evaluate(tmp_path: Path):
 
 def _generated(tmp_path: Path, config: str | None, functions: dict[str, str] | None = None) -> tuple[Any, ShellConfig]:
     """Scan a throwaway fish home holding *config*, then generate from the scan."""
-    scanned = _scan_fish(tmp_path, config, dict(functions or {}))
+    scanned = scan_fish(tmp_path, config, dict(functions or {}))
     return generate_shell(scanned), scanned
 
 
 def _run_fish(script: str, home: Path, **env: str) -> subprocess.CompletedProcess[str]:
     """Run *script* in a fish that loads no configuration."""
-    assert _FISH is not None
+    assert FISH is not None
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), **env}
-    return subprocess.run([_FISH, "--no-config", "-c", script], capture_output=True, text=True, env=env, check=False)  # noqa: S603
+    return subprocess.run([FISH, "--no-config", "-c", script], capture_output=True, text=True, env=env, check=False)  # noqa: S603
 
 
 def test_shell_init_text() -> None:
@@ -155,7 +157,7 @@ def test_shell_init_text() -> None:
     ]
 
 
-@_requires_fish
+@requires_fish
 class TestShellInit:
     """`_SHELL_INIT` under a real fish, with its fixed paths replaced by scratch ones and a stand-in `brew`."""
 
@@ -197,7 +199,7 @@ class TestShellInit:
         (tmp_path / "init.fish").write_text(init)
         inner = f"source {tmp_path}/init.fish; string join \\n $PATH"
 
-        lines = self._paths(tmp_path, f"source {tmp_path}/init.fish; {_FISH} --no-config -c '{inner}'")
+        lines = self._paths(tmp_path, f"source {tmp_path}/init.fish; {FISH} --no-config -c '{inner}'")
 
         assert lines == ["/mine", "/brew/bin", "/usr/bin", "/bin"]
 
@@ -314,13 +316,13 @@ class TestCarriedConfig:
         assert result.withheld == 0
         assert result.ported_functions == 1  # `outer`; the nested function has no definition of its own
 
-    @_requires_fish
+    @requires_fish
     def test_the_carried_config_is_accepted_by_fish(self, tmp_path: Path) -> None:
-        assert _fish_accepts(_REALISTIC, tmp_path), "fixture is not valid fish"
+        assert fish_accepts(_REALISTIC, tmp_path), "fixture is not valid fish"
 
         result, _scanned = _generated(tmp_path / "scan", _REALISTIC)
 
-        assert _fish_accepts(_HEADER + _carried(result.rendered), tmp_path)
+        assert fish_accepts(_HEADER + _carried(result.rendered), tmp_path)
 
     def test_functions_defined_in_the_config_are_not_also_written_as_files(self, tmp_path: Path) -> None:
         config = "function in_config\n  echo a\nend\n"
@@ -375,6 +377,13 @@ class TestCarriedConfig:
         assert _carried(result.rendered) == config
         assert "fish/functions/open.fish" not in result.rendered
 
+    def test_a_function_file_equal_to_a_conditional_definition_is_written(self, tmp_path: Path) -> None:
+        definition = "function f\n  echo hi\nend"
+
+        result, _scanned = _generated(tmp_path, f"if false\n{definition}\nend\n", {"f": definition})
+
+        assert _function_file(result.rendered, "f") == definition + "\n"
+
     def test_a_withheld_conditional_definition_leaves_the_function_file(self, tmp_path: Path) -> None:
         config = f"if false\n    function f\n        echo {_TOKEN}\n    end\nend\n"
 
@@ -413,7 +422,7 @@ class TestNotCaptured:
 
         assert "# not ported: [not captured] the functions directory: unreadable when it was scanned" in rendered
 
-    @_requires_fish
+    @requires_fish
     def test_a_config_with_a_byte_order_mark_runs_from_its_first_line(self, tmp_path: Path) -> None:
         result, _scanned = _generated(tmp_path / "scan", "\ufeffset -gx A 1\necho A=$A\n")
 
@@ -533,15 +542,15 @@ class TestWithholding:
             assert _TOKEN not in text
         assert result.withheld >= 1
 
-    @_requires_fish
+    @requires_fish
     @pytest.mark.parametrize(("source", "expected"), _WITHHOLDING)
     def test_the_output_is_still_valid_fish(self, source: str, expected: str, tmp_path: Path) -> None:
         source = source.replace("@@", _SECRET).replace("%%", _TOKEN)
-        assert _fish_accepts(source, tmp_path), "fixture is not valid fish"
+        assert fish_accepts(source, tmp_path), "fixture is not valid fish"
 
         result, _scanned = _generated(tmp_path / "scan", source)
 
-        assert _fish_accepts(_carried(result.rendered), tmp_path)
+        assert fish_accepts(_carried(result.rendered), tmp_path)
 
     def test_everything_that_is_not_withheld_is_byte_identical(self, tmp_path: Path) -> None:
         source = _REALISTIC + f"set -gx API_TOKEN {_SECRET}\n" + "echo tail\n"
@@ -579,7 +588,7 @@ class TestWithholding:
         assert result.ported_functions == 1
         assert _SECRET not in result.rendered
 
-    @_requires_fish
+    @requires_fish
     @pytest.mark.parametrize(
         "source",
         [
@@ -610,13 +619,12 @@ class TestWithholding:
     def test_a_secret_outside_every_command_withholds_the_whole_file(self) -> None:
         source = "echo ://|me:pw@h\n"  # the credential shape starts at the pipe
 
-        assert shell_generator._withhold(source) is None
         assert "me:pw" not in generate_shell(_fish_config(config_source=source)).rendered
 
     def test_text_that_still_holds_a_secret_after_replacement_is_withheld_whole(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(shell_generator, "_LINE_WITHHELD", f"# {shell_generator.REDACTED}")
+        monkeypatch.setattr(_fish_withhold, "_LINE", f"# {REDACTED} {{}}")
         config = _fish_config(config_source=f"echo ok\nset -gx API_TOKEN {_SECRET}\n")
 
         result = generate_shell(config)
@@ -631,7 +639,8 @@ class TestWithholding:
             metadata={"config_source": f"echo {_TOKEN}\n"},
         )
         monkeypatch.setattr(shell_generator, "classify_shell_setting", lambda _config: [leaked])
-        monkeypatch.setattr(shell_generator, "_withhold", shell_generator._Carried)
+        untouched = _fish_withhold.Carried(f"echo {_TOKEN}\n", 0, 0, frozenset(), {}, frozenset())
+        monkeypatch.setattr(shell_generator, "withhold", lambda _text, _bodies: untouched)
 
         with pytest.raises(ValueError, match="credential-shaped") as raised:
             generate_shell(_fish_config())
@@ -700,9 +709,9 @@ class TestLeakTable:
 
     @pytest.mark.parametrize(
         ("template", "placement"),
-        [(template, "{line}\n") for template in _LEAKS]
-        + [(template, "if true\n    {line}\nend\n") for template in _LEAKS[::12]]
-        + [(template, "function f\n    {line}\nend\n") for template in _LEAKS[::12]],
+        [(template, "{line}\n") for template in LEAKS]
+        + [(template, "if true\n    {line}\nend\n") for template in LEAKS[::12]]
+        + [(template, "function f\n    {line}\nend\n") for template in LEAKS[::12]],
     )
     def test_a_leak_reaches_neither_the_scan_nor_the_module(
         self, template: str, placement: str, tmp_path: Path
@@ -715,8 +724,8 @@ class TestLeakTable:
         assert _SECRET not in result.rendered
 
     def test_a_credential_shape_reaches_neither_the_scan_nor_the_module(self, tmp_path: Path) -> None:
-        for number, (shape, context) in enumerate(zip(sorted(_TOKEN_SHAPES), _CONTEXTS * 4, strict=False)):
-            token = _TOKEN_SHAPES[shape]
+        for number, (shape, context) in enumerate(zip(sorted(TOKEN_SHAPES), CONTEXTS * 4, strict=False)):
+            token = TOKEN_SHAPES[shape]
 
             result, scanned = _generated(tmp_path / str(number), context.format(t=token) + "\n")
 
@@ -790,17 +799,17 @@ def _corpus_config(seed: int) -> str:
     return "".join(parts)
 
 
-@_requires_fish
+@requires_fish
 @pytest.mark.parametrize("seed", range(60))
 def test_valid_configs_stay_valid_fish_after_withholding(seed: int, tmp_path: Path) -> None:
     config = _corpus_config(seed)
-    assert _fish_accepts(config, tmp_path), f"fixture is not valid fish:\n{config}"
+    assert fish_accepts(config, tmp_path), f"fixture is not valid fish:\n{config}"
 
     result, scanned = _generated(tmp_path / "scan", config)
 
     carried = _carried(result.rendered)
     assert _SECRET not in carried + scanned.model_dump_json()
-    assert _fish_accepts(carried, tmp_path), f"input:\n{config}\noutput:\n{carried}"
+    assert fish_accepts(carried, tmp_path), f"input:\n{config}\noutput:\n{carried}"
     source_lines = set(config.splitlines())
     for line in carried.splitlines():
         assert line in source_lines or line.lstrip().startswith("#") or "# mac2nix:" in line, line
@@ -911,6 +920,11 @@ def test_pathological_configs_render_quickly(unit: str) -> None:
         "function f; set -gx A_TOKEN x; end",
         "cmd --token x\nand echo b",
         "while true; set -gx A_TOKEN x; end",
+        "set -gx A_TOKEN x$A_TOKEN",
+        "alias a 'cmd --token x'\na; or echo b",
+        "function f; g; end\nfunction g; f; cmd --token x; end\nf",
+        "function f; set -g V x; end\nf; cmd --token x\necho $V",
+        "function f; end\nf; cmd --token x; or exit",
     ],
 )
 def test_many_withheld_parts_render_quickly(line: str) -> None:
@@ -923,10 +937,31 @@ def test_many_withheld_parts_render_quickly(line: str) -> None:
     assert result.withheld >= 1
 
 
+@pytest.mark.parametrize("before", ["cmd --token x; or exit\n", "cmd --token x\nf0; and echo\n"])
+@pytest.mark.parametrize("link", ["function f{i}; set x 1; f{next}; end\n", "function f{next}; f{i}; end\n"])
+def test_long_chains_of_functions_render_quickly(link: str, before: str) -> None:
+    count = 25_000
+    chain = "".join(link.format(i=i, next=i + 1) for i in range(count))
+    callers = "function f{}\n{}end\n".format(count, "".join(f"f{i}\n" for i in range(count)))
+    source = redact_fish_source(before) + chain + callers
+    bodies = {block.name: source[block.start : block.end] for block in function_blocks(source)[0]}
+
+    start = time.monotonic()
+    generate_shell(_fish_config(config_source=source, function_bodies=bodies))
+
+    assert time.monotonic() - start < TIME_LIMIT
+
+
+def test_a_long_chain_of_evals_renders() -> None:
+    source = "eval " * 5000 + "true\n"
+
+    assert _carried(generate_shell(_fish_config(config_source=source)).rendered) == source
+
+
 def test_deeply_nested_blocks_are_split_quickly() -> None:
     source = "{\n" * 150_000 + "}\n" * 150_000
 
     start = time.monotonic()
-    assert len(shell_generator._pieces(source)) == 300_000
+    assert len(_fish_withhold._pieces(source)) == 300_000
 
     assert time.monotonic() - start < TIME_LIMIT

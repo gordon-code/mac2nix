@@ -483,9 +483,10 @@ def generate(output_dir: Path, hostname: str, scan_file: Path | None, domains: s
     if result.ran:
         click.echo(f"Generated: {', '.join(sorted(result.ran))}")
     if result.shell is not None:
+        dependent = f" and {result.shell.dependent} that depended on one" if result.shell.dependent else ""
         click.echo(
             f"Shell: ported {result.shell.ported_functions} function(s), withheld {result.shell.withheld} "
-            "sensitive item(s). Review shell.nix before committing or pushing it."
+            f"sensitive item(s){dependent}. Review shell.nix before committing or pushing it."
         )
     for domain, reason in sorted(result.skipped.items()):
         click.echo(f"Skipped {domain}: {reason}")

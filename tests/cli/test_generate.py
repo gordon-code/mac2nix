@@ -354,6 +354,14 @@ class TestGenerateShellDomain:
         assert "Review shell.nix before committing or pushing it." in result.output
         assert _TOKEN not in result.output
 
+    def test_summary_counts_what_depended_on_a_withheld_part(self, tmp_path: Path) -> None:
+        shell = _fish_shell()
+        shell.config_source = "leaky; or echo no\necho ok\n"
+
+        result, _host_dir = _run_generate(tmp_path, shell)
+
+        assert "withheld 1 sensitive item(s) and 1 that depended on one. Review shell.nix" in result.output
+
     @pytest.mark.parametrize("domains", ["shell", "preferences,shell", "shell, preferences"])
     def test_shell_domain_can_be_requested(self, tmp_path: Path, domains: str) -> None:
         result, host_dir = _run_generate(tmp_path, _fish_shell(), "--domains", domains)
