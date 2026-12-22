@@ -27,6 +27,10 @@ jobs:
       - name: Type check
         run: make typecheck
 
+      # The fish-gated tests fail without it here instead of skipping.
+      - name: Install fish
+        run: brew install fish
+
       - name: Test
         run: make test
 
@@ -75,7 +79,7 @@ jobs:
           git fetch origin "${{ github.base_ref }}" --depth=1
           changed=$(git diff --name-only "origin/${{ github.base_ref }}" HEAD)
           echo "$changed"
-          if echo "$changed" | grep -qE '^(src/mac2nix/generators/|src/mac2nix/templates/|src/mac2nix/vm/|tests/generators/|tests/vm/|tests/vm_fixtures\.py)'; then
+          if grep -qE '^(src/mac2nix/generators/|src/mac2nix/templates/|src/mac2nix/vm/|tests/generators/|tests/vm/|tests/vm_fixtures\.py)' <<<"$changed"; then
             echo "vm-relevant=true" >> "$GITHUB_OUTPUT"
           else
             echo "vm-relevant=false" >> "$GITHUB_OUTPUT"
