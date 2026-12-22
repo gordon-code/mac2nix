@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import contextvars
 import errno
+import functools
 import hashlib
 import logging
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -290,16 +292,130 @@ LAUNCHD_DIRS: list[tuple[Path, str]] = [
 ]
 
 
+REDACTED = "***REDACTED***"
+
 SENSITIVE_KEY_PATTERNS = frozenset(
     {"_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_CREDENTIAL", "_AUTH", "_PASSPHRASE", "_BEARER"}
 )
+
+# Redacts values in key=value / key: value lines where the key contains a sensitive word.
+# Uses separator-prefixed compound patterns ([_.-]key, [_.-]token, etc.) to avoid false
+# positives on words like "monkey", "turkey", "keyboard". Standalone patterns (password,
+# secret, token) are anchored to the start of the key. Handles JSON quoted keys.
+SENSITIVE_VALUE_RE = re.compile(
+    r'^(\s*"?(?:\S*[_.\-](?:key|token|secret|password|credential|auth|private|cookie|session|bearer)'
+    r'|password|passwd|secret|token)"?\s*[:=]\s*).+',
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Credential shapes recognisable without a key name. Possessive quantifiers keep matching linear;
+# the character classes never include quotes, `;` or whitespace, so a match cannot swallow shell syntax.
+SENSITIVE_VALUE_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:"
+    r"gh[opsur]_[A-Za-z0-9]{6,}+"
+    r"|github_pat_[A-Za-z0-9_]{6,}+"
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{6,}+"
+    r"|sk-(?=[A-Za-z_-]{0,64}[0-9])[A-Za-z0-9_-]{16,}+"
+    r"|A(?:KIA|SIA)[A-Z0-9]{16}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}+"
+    r"|hooks\.slack\.com/services/[A-Za-z0-9/_-]{8,}+"
+    r"|eyJ[A-Za-z0-9_=-]{4,}+\.[A-Za-z0-9_=-]{4,}+(?:\.[A-Za-z0-9_=-]*+)?"
+    r"|glpat-[A-Za-z0-9_-]{16,}+"
+    r"|npm_[A-Za-z0-9]{20,}+"
+    r"|AIza[A-Za-z0-9_-]{30,}+"
+    r"|hf_[A-Za-z0-9]{30,}+"
+    r"|pypi-[A-Za-z0-9_-]{50,}+"
+    r"|SG\.[A-Za-z0-9_-]{16,}+\.[A-Za-z0-9_-]{16,}+"
+    r"|dop_v1_[a-f0-9]{40,}+"
+    r"|whsec_[A-Za-z0-9]{16,}+"
+    r"|AGE-SECRET-KEY-[A-Z0-9]{20,}+"
+    r"|(?i:bearer)[ \t]++(?=[A-Za-z._~+/=-]{0,64}[0-9])[A-Za-z0-9._~+/=-]{8,}+"
+    r")"
+    r"|-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"
+    r"|(?<=://)[^\s/:@'\";]++:(?!\$)[^\s/@'\";]++(?=@)"
+    r"|(?<=://)(?!\$)[^\s/:@'\";]{20,}+(?=@)"
+)
+
+# A private key from its first line to its last, or to the end of the text when it has no last line.
+PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN ((?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?)-----.*?(?:-----END \1-----|\Z)", re.DOTALL
+)
+
+# Bare-word complement to SENSITIVE_KEY_PATTERNS' underscore-delimited substrings: catches
+# the same concepts split across camelCase boundaries or plain-text delimiters instead of
+# underscores (e.g. "authToken=...", "Authorization: Bearer ..."). "key" is deliberately
+# excluded -- unlike the other words here, it's an overloaded, common word in identifiers
+# that have nothing to do with secrets (sort key, primary key, hot key, dictionary key,
+# "SomeUnknownKey" as a generic placeholder name, a preference literally named "Key"), and
+# no tokenization heuristic reliably separates "ApiKey" from "PrimaryKey" or "SortKey".
+# SENSITIVE_KEY_PATTERNS' underscore-anchored "_KEY" already covers the safe SNAKE_CASE
+# form. Bare high-entropy secrets with no accompanying keyword at all are not detectable by
+# any keyword list and are out of scope here.
+_SENSITIVE_TOKENS: frozenset[str] = frozenset(
+    {"token", "secret", "password", "credential", "auth", "passphrase", "bearer"}
+)
+
+# Mirrors ephemeral_filter.py's camelCase/non-alnum tokenizer.
+_CAMEL_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z0-9]+|[A-Z0-9]+")
+_NON_ALNUM_RE = re.compile(r"[^A-Za-z0-9]+")
+
+
+def _tokenize(text: str) -> list[str]:
+    tokens: list[str] = []
+    for segment in _NON_ALNUM_RE.split(text):
+        if segment:
+            tokens.extend(match.lower() for match in _CAMEL_TOKEN_RE.findall(segment))
+    return tokens
+
+
+def contains_sensitive_pattern(text: str) -> bool:
+    upper = text.upper()
+    if any(pattern in upper for pattern in SENSITIVE_KEY_PATTERNS):
+        return True
+    return any(token in _SENSITIVE_TOKENS for token in _tokenize(text))
+
+
+# Shell names are judged word by word (`API_KEY` and `apiKey` are both "api", "key"). The first
+# set counts as a whole word, the parts anywhere in a word (GITHUBTOKEN), the endings at its end
+# (APIKEY, DBPASS).
+_SECRET_WORDS = frozenset({"bearer", "cookie", "cookies", "cred", "creds", "pat", "private", "pw", "session"})
+_SECRET_PARTS = ("token", "secret", "password", "passwd", "passphrase", "passcode", "credential", "apikey", "auth")
+_SECRET_ENDINGS = ("key", "pass", "pwd")
+_ORDINARY_WORDS = frozenset(
+    {"author", "monkey", "turkey", "donkey", "hotkey", "whiskey", "hockey", "jockey"}
+    | {"compass", "encompass", "bypass", "trespass", "surpass", "overpass", "underpass"}
+)
+_ORDINARY_NAMES = frozenset({"pwd", "oldpwd", "old_pwd", "ssh_auth_sock"})
+# Names of keyboard keys and key bindings: fish_key_bindings, FZF_CTRL_T_KEY, MY_TMUX_KEY (not FZF_API_KEY).
+_KEYBOARD_KEY_RE = re.compile(
+    r"\bkeys?(?= (?:binds?|bindings?|reader|repeat|timeout)\b)"
+    r"|(?<=tmux )keys?$"
+    r"|^fzf (?!api )(?:\w+ )*?keys?(?=$| (?:opts|options|command)$)"
+)
+
+
+@functools.lru_cache(maxsize=4096)
+def is_sensitive_shell_name(name: str) -> bool:
+    """Whether a shell variable, alias or option name suggests its value is a secret."""
+    if name.lower().replace("-", "_") in _ORDINARY_NAMES:
+        return False
+    segments = [part.lower() for part in _NON_ALNUM_RE.split(name)]
+    for words in (segments, _tokenize(name)):
+        for numbered in _KEYBOARD_KEY_RE.sub("", " ".join(words)).split():
+            word = numbered.rstrip("0123456789")
+            singular = word if word.endswith("ss") else word.removesuffix("s")
+            if singular not in _ORDINARY_WORDS and (
+                word in _SECRET_WORDS or any(p in word for p in _SECRET_PARTS) or singular.endswith(_SECRET_ENDINGS)
+            ):
+                return True
+    return False
 
 
 def redact_sensitive_keys(data: dict[str, Any]) -> None:
     """Recursively redact values whose key contains a sensitive pattern."""
     for key in list(data.keys()):
         if any(p in key.upper() for p in SENSITIVE_KEY_PATTERNS):
-            data[key] = "***REDACTED***"
+            data[key] = REDACTED
         elif isinstance(data[key], dict):
             redact_sensitive_keys(data[key])
         elif isinstance(data[key], list):

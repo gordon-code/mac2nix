@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import re
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +22,8 @@ from mac2nix.models.files import (
 )
 from mac2nix.scanners._utils import (
     NON_CONFIG_EXTENSIONS,
+    REDACTED,
+    SENSITIVE_VALUE_RE,
     WALK_SKIP_DIRS,
     WALK_SKIP_SUFFIXES,
     hash_file,
@@ -83,17 +84,6 @@ _TRANSIENT_DIRS = frozenset(
         "Autosave Information",
     }
 )
-
-# Redacts values in key=value / key: value lines where the key contains a sensitive word.
-# Uses separator-prefixed compound patterns ([_.-]key, [_.-]token, etc.) to avoid false
-# positives on words like "monkey", "turkey", "keyboard". Standalone patterns (password,
-# secret, token) are anchored to the start of the key. Handles JSON quoted keys.
-_SENSITIVE_VALUE_RE = re.compile(
-    r'^(\s*"?(?:\S*[_.\-](?:key|token|secret|password|credential|auth)'
-    r'|password|passwd|secret|token)"?\s*[:=]\s*).+',
-    re.IGNORECASE | re.MULTILINE,
-)
-
 
 _SYSTEM_SCAN_PATTERNS: dict[str, str] = {
     "Extensions": "*.kext",
@@ -387,7 +377,7 @@ class LibraryScanner(BaseScannerPlugin):
             if size < 65536:
                 with contextlib.suppress(OSError):
                     raw_text = filepath.read_text(errors="replace")
-                    text_content = _SENSITIVE_VALUE_RE.sub(r"\1***REDACTED***", raw_text)
+                    text_content = SENSITIVE_VALUE_RE.sub(rf"\1{REDACTED}", raw_text)
             strategy = "text_capture" if text_content else "hash_only"
         elif suffix in _BUNDLE_EXTENSIONS:
             strategy = "bundle"

@@ -2,7 +2,11 @@
 
 from pathlib import Path
 
+import pytest
+
 from mac2nix.mappings.classifier import (
+    FISH_CONFIG_DESTINATION,
+    FISH_FUNCTIONS_DESTINATION,
     ClassificationTier,
     classify_app,
     classify_app_config,
@@ -679,3 +683,151 @@ class TestClassifyShellSettingSensitiveRedaction:
         results = classify_shell_setting(config)
         path_result = next(r for r in results if r.destination == "environment.systemPath")
         assert path_result.metadata == {"path_components": ["/opt/homebrew/bin"]}
+
+
+# Fake credential body, split so no source line is shaped like a real secret.
+_SECRET = "hunter" + "2zz"
+_USERPASS = "me:" + _SECRET
+
+
+class TestClassifyShellFunctionBodies:
+    def test_captured_functions_route_to_one_native_result(self) -> None:
+        bodies = {"greet": "function greet\n  echo hi $argv\nend\n", "up": "function up; cd ..; end"}
+        results = classify_shell_setting(ShellConfig(shell_type="fish", function_bodies=bodies))
+
+        result = next(r for r in results if r.destination == FISH_FUNCTIONS_DESTINATION)
+        assert result.tier == ClassificationTier.NATIVE
+        assert result.metadata == {"function_bodies": bodies}
+
+    def test_no_captured_functions_produce_no_functions_result(self) -> None:
+        results = classify_shell_setting(ShellConfig(shell_type="fish", function_bodies={}))
+
+        assert all(r.destination != FISH_FUNCTIONS_DESTINATION for r in results)
+
+    def test_a_body_that_was_not_redacted_is_redacted_again(self) -> None:
+        bodies = {
+            "deploy": f"function deploy\n  curl -u {_USERPASS} https://example.com/up\nend",
+            "ok": "function ok; end",
+        }
+        results = classify_shell_setting(ShellConfig(shell_type="fish", function_bodies=bodies))
+
+        result = next(r for r in results if r.destination == FISH_FUNCTIONS_DESTINATION)
+        assert result.metadata is not None
+        assert _SECRET not in str(result.metadata)
+        assert result.metadata["function_bodies"]["ok"] == bodies["ok"]
+        assert result.metadata["potentially_sensitive_entries_redacted"] is True
+
+    def test_conf_d_snippets_are_reported_by_file_name_only(self) -> None:
+        config = ShellConfig(
+            shell_type="fish",
+            conf_d_files=[
+                Path("/Users/me/.config/fish/conf.d/10-nix.fish"),
+                Path("/Users/me/.config/fish/conf.d/z.fish"),
+            ],
+        )
+        results = classify_shell_setting(config)
+
+        report = next(r for r in results if "conf.d" in r.destination)
+        assert report.tier == ClassificationTier.MANUAL_REPORT
+        assert report.metadata == {"conf_d_files": ["10-nix.fish", "z.fish"]}
+
+    def test_config_source_routes_to_a_native_result_for_the_whole_file(self) -> None:
+        source = "set -gx EDITOR nvim\nif status is-interactive\n  abbr -a gs 'git status'\nend\n"
+        results = classify_shell_setting(ShellConfig(shell_type="fish", config_source=source))
+
+        result = next(r for r in results if r.destination == FISH_CONFIG_DESTINATION)
+        assert result.tier == ClassificationTier.NATIVE
+        assert result.metadata == {"config_source": source}
+
+    def test_no_config_source_produces_no_config_result(self) -> None:
+        for source in (None, ""):
+            results = classify_shell_setting(ShellConfig(shell_type="fish", config_source=source))
+
+            assert all(r.destination != FISH_CONFIG_DESTINATION for r in results)
+
+    def test_config_source_that_was_not_redacted_is_redacted_again(self) -> None:
+        source = f"echo ok\nset -gx API_TOKEN {_SECRET}\ncurl -u {_USERPASS} x\n"
+        results = classify_shell_setting(ShellConfig(shell_type="fish", config_source=source))
+
+        result = next(r for r in results if r.destination == FISH_CONFIG_DESTINATION)
+        assert result.metadata is not None
+        assert _SECRET not in str(result.metadata)
+        assert result.metadata["config_source"].startswith("echo ok\n")
+        assert result.metadata["potentially_sensitive_entries_redacted"] is True
+
+    def test_environment_results_stay_alongside_the_config_source(self) -> None:
+        config = ShellConfig(shell_type="fish", env_vars={"EDITOR": "nvim"}, config_source="set -gx EDITOR nvim\n")
+        destinations = {r.destination for r in classify_shell_setting(config)}
+
+        assert {"environment.variables", FISH_CONFIG_DESTINATION} <= destinations
+
+    def test_sourced_files_are_a_manual_report_of_their_paths(self) -> None:
+        config = ShellConfig(shell_type="fish", sourced_files=[Path("/Users/me/extra.fish"), Path("/opt/x.fish")])
+        results = classify_shell_setting(config)
+
+        report = next(r for r in results if "sourced" in r.destination)
+        assert report.tier == ClassificationTier.MANUAL_REPORT
+        assert report.metadata == {"sourced_files": ["/Users/me/extra.fish", "/opt/x.fish"]}
+
+    def test_fish_alias_keeps_words_that_only_look_like_credential_names(self) -> None:
+        config = ShellConfig(shell_type="fish", aliases={"tn": "tmux new-session -s", "ll": "ls -la"})
+        results = classify_shell_setting(config)
+
+        aliases = next(r for r in results if r.destination == "environment.shellAliases")
+        assert aliases.metadata == {"aliases": {"tn": "tmux new-session -s", "ll": "ls -la"}}
+
+    def test_fish_alias_hides_only_the_secret_part_of_its_value(self) -> None:
+        config = ShellConfig(shell_type="fish", aliases={"up": f"curl -u {_USERPASS} https://example.com"})
+        results = classify_shell_setting(config)
+
+        aliases = next(r for r in results if r.destination == "environment.shellAliases")
+        assert aliases.metadata is not None
+        assert _SECRET not in str(aliases.metadata)
+        assert aliases.metadata["aliases"]["up"].endswith("https://example.com")
+        assert aliases.metadata["potentially_sensitive_entries_redacted"] is True
+
+    def test_fish_variable_with_a_sensitive_name_is_hidden_whole(self) -> None:
+        config = ShellConfig(shell_type="fish", env_vars={"API_TOKEN": "x", "EDITOR": "nvim"})
+        results = classify_shell_setting(config)
+
+        env = next(r for r in results if r.destination == "environment.variables")
+        assert env.metadata is not None
+        assert env.metadata["env_vars"] == {"API_TOKEN": "***REDACTED***", "EDITOR": "nvim"}
+
+    def test_zsh_alias_value_is_still_redacted_whole(self) -> None:
+        config = ShellConfig(shell_type="zsh", aliases={"up": "deploy --auth_token abc", "s": "ls /tmp/_session_dir"})
+        results = classify_shell_setting(config)
+
+        aliases = next(r for r in results if r.destination == "environment.shellAliases")
+        assert aliases.metadata is not None
+        assert aliases.metadata["aliases"] == {"up": "***REDACTED***", "s": "ls /tmp/_session_dir"}
+
+    def test_fish_path_entries_are_checked_for_secrets(self) -> None:
+        config = ShellConfig(
+            shell_type="fish", path_components=["/opt/homebrew/bin", f"https://me:{_SECRET}@example.com/bin"]
+        )
+        results = classify_shell_setting(config)
+
+        paths = next(r for r in results if r.destination == "environment.systemPath")
+        assert paths.metadata is not None
+        assert _SECRET not in str(paths.metadata)
+        assert paths.metadata["path_components"][0] == "/opt/homebrew/bin"
+
+
+class TestSensitiveNameBoundary:
+    @pytest.mark.parametrize(
+        "key",
+        ["last_session_id", "show_passed_tests", "use_private_browsing", "accept_cookie_banner", "old_pwd", "x_pw"],
+    )
+    def test_shell_only_words_do_not_make_a_preference_sensitive(self, key: str) -> None:
+        domain = _domain("com.example.app", {key: "x"})
+
+        assert classify_preference(domain, key, "x").tier == ClassificationTier.CUSTOM_PREFS
+
+    def test_screencapture_location_under_a_private_directory_is_still_native(self) -> None:
+        domain = _domain("com.apple.screencapture", {"location": "/private/tmp/shots"})
+
+        result = classify_preference(domain, "location", "/private/tmp/shots")
+
+        assert result.tier == ClassificationTier.NATIVE
+        assert result.nix_path == "system.defaults.screencapture.location"
