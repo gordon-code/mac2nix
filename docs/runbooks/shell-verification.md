@@ -26,10 +26,15 @@ your login shell.
 
 ## 1. Build without switching
 
+Keep everything these checks create outside the flake directory: Nix copies that directory into the
+world-readable `/nix/store`.
+
 ```sh
-nix build .#darwinConfigurations.<host>.system --out-link result
-find -L result/etc/fish -name '*.fish' -exec result/sw/bin/fish --no-config --no-execute {} \;
-grep fish result/etc/shells
+mkdir -p ~/mac2nix-verify/home
+nix build .#darwinConfigurations.<host>.system --out-link ~/mac2nix-verify/result
+find -L ~/mac2nix-verify/result/etc/fish -name '*.fish' \
+  -exec ~/mac2nix-verify/result/sw/bin/fish --no-config --no-execute {} \;
+grep fish ~/mac2nix-verify/result/etc/shells
 ```
 
 Expected: the build succeeds, `find` prints **nothing**, and `grep` prints
@@ -41,9 +46,16 @@ On failure: output names the file and line. There are two ways to fix it, here a
 
 - Edit `hosts/darwin/<host>/shell.nix` and rebuild. Do **not** rerun `generate` afterwards: it
   rewrites `shell.nix` and drops your edits.
-- Edit the fish config on the source Mac, run `mac2nix scan -o scan.json` there again, then
-  `generate --scan-file scan.json`, and rebuild. Keep that file: once `~/.config/fish` is moved
-  aside (gate 5), a scan of this Mac no longer finds your config.
+- Edit the fish config on the source Mac, scan and generate again, and rebuild. Run mac2nix the way you
+  did before (`uv run mac2nix` from its checkout), and keep the scan outside the flake directory:
+
+  ```sh
+  mac2nix scan -o ~/mac2nix-verify/scan.json
+  mac2nix generate <flake directory> --hostname <host> --domains shell --scan-file ~/mac2nix-verify/scan.json
+  ```
+
+  Keep that file: once `~/.config/fish` is moved aside (gate 5), a scan of this Mac no longer finds
+  your config.
 
 If the flake directory is a git repository, `git add` new files such as `shell.nix` before building:
 Nix ignores untracked files. Do not commit or push before gate 3. If the build fails while fetching
@@ -51,7 +63,7 @@ something from the network, rerun it.
 
 ## 2. Source the built file in a scratch shell
 
-Create `verify.fish` next to `result`. Edit the names on the last lines to ones you know exist:
+Create `~/mac2nix-verify/verify.fish`. Edit the names on the last lines to ones you know exist:
 
 ```fish
 for brew in /opt/homebrew/bin/brew /usr/local/bin/brew
@@ -71,10 +83,10 @@ Run it with the environment a new terminal gets after the switch, not with the o
 shell. `PATH` below is nix-darwin's default with `result/sw` in place of `/run/current-system/sw`:
 
 ```sh
-mkdir -p scratch-home
+cd ~/mac2nix-verify
 clean() {
-  env -i HOME="$PWD/scratch-home" USER="$USER" TERM="$TERM" EDITOR=nano PAGER='less -R' \
-    PATH="$PWD/scratch-home/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:$PWD/result/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  env -i HOME="$PWD/home" USER="$USER" TERM="$TERM" EDITOR=nano PAGER='less -R' \
+    PATH="$PWD/home/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:$PWD/result/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
     "$PWD/result/sw/bin/fish" --no-config "$@" verify.fish </dev/null >/dev/null
 }
 clean
@@ -100,10 +112,12 @@ flake or remove the line. Do not install it with `brew` by hand: the switch remo
 the flake does not list (gate 5). Without the tool the rest of that line's block does not run.
 
 `Error encountered while sourcing file` means `config.fish` sources a file that is not carried over. Copy
-the file to the same place under `scratch-home` to test with it, and plan to put it in the real place too
-(gate 5), or remove the line.
+the file to the same place under `~/mac2nix-verify/home` to test with it, and plan to put it in the real
+place too (gate 5), or remove the line.
 
 On failure: read the first error; it points at a line in `mac2nix.fish` or names the missing file.
+Go back to the flake directory for the next gate. `~/mac2nix-verify` can hold copies of secrets: delete it
+when you are done.
 
 ## 3. Read all of `shell.nix` before committing or pushing
 
@@ -139,11 +153,13 @@ Then read the whole file. Check:
     `docker login`, `podman login`, `redis-cli` and `htpasswd` (`http -a`, `openssl -k`,
     `sqlcmd -P`, `security ... -w`);
   - a secret passed by position to a tool other than `vault login`, `ngrok authtoken`,
-    `ngrok config add-authtoken`, `networksetup -setairportnetwork` and `htpasswd`;
+    `ngrok config add-authtoken`, `networksetup -setairportnetwork` and `htpasswd`. Inside quotes, as in
+    `alias vl 'vault login SECRET'`, those are caught only when the value looks like a token;
   - a short token used as the user name of a URL, without a password: `https://TOKEN@host` with fewer
     than 20 characters;
   - the value of a name whose only hint is `session`, `cookie`, `private` or a bare `pat`, when it does not
-    look like a token (16 or more characters with a digit, no spaces or slashes);
+    look like a token (16 or more characters with a digit, no spaces or slashes); for lower-case names
+    ending in `_pwd` or `_pat`, fewer than 8 characters or no digit; an unquoted `PWD=SECRET` argument;
   - a secret that reaches a sensitive name through an innocent one:
     `for t in SECRET; set -gx API_TOKEN $t; end`, or a value kept in an innocently named variable;
   - a secret compared or piped: `test "$API_TOKEN" = SECRET`,
@@ -155,9 +171,11 @@ Then read the whole file. Check:
   The reverse also happens, so expect some missing values. These parts of a name hide any literal value,
   also a harmless one: `token`, `secret`, `password`, `passwd`, `passphrase`, `passcode`, `credential`, `auth`
   and `apikey` anywhere; `key` and `pass` at the end of a word (`SORT_KEY`, but not `KEYMAP`); the words `cred`,
-  `creds`, `bearer` and `pw`; and `pwd` or `pat` as the last word of a longer name (`file_pat`).
+  `creds`, `bearer` and `pw`; and `PWD` or `PAT` as the last word of a longer name that is not all lower
+  case (`MYSQL_PWD`).
 
-On failure: fix it in one of the two ways from gate 1 and restart from there. A leaked credential means rotate it, not just delete it.
+On failure: fix it in one of the two ways from gate 1 and restart from there. A leaked credential means
+rotate it, not just delete it.
 
 ## What is not carried over
 
@@ -180,7 +198,7 @@ Keep two terminal windows open that do not depend on this configuration:
 
 ```sh
 /bin/zsh -f
-result/sw/bin/fish --no-config
+~/mac2nix-verify/result/sw/bin/fish --no-config
 ```
 
 Both start without reading any config. To undo a switch:
@@ -211,6 +229,18 @@ nix eval --raw .#darwinConfigurations.<host>.config.homebrew.brewfile
 
 Then either add what you want to keep to `homebrew.brews` and `homebrew.casks` in the flake, or set
 `cleanup = "none";` in that file. Rebuild (gate 1) after changing it.
+
+nix-homebrew also stops the switch with `An existing .../Library/Taps is in the way` when Homebrew
+already has taps on this Mac:
+
+```sh
+ls /opt/homebrew/Library/Taps            # Apple Silicon
+ls /usr/local/Homebrew/Library/Taps      # Intel
+```
+
+If one of them lists anything, add every tap you need besides `homebrew/core` and `homebrew/cask` to
+`nix-homebrew.taps` in the flake (as `lib/helpers.nix` does for those two), then move that `Taps`
+directory aside right before switching.
 
 If this Mac already has a `~/.config/fish`, move it aside right before switching:
 
