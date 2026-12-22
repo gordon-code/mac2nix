@@ -6,7 +6,7 @@ start `bash` first. Run them in the flake directory you passed to `generate`. Re
 with the hostname you registered. Nothing before gate 5 changes the system, and only gate 7 changes
 your login shell.
 
-## 0. What `shell.nix` does
+## What `shell.nix` does
 
 - It ports your fish configuration **as fish**. There is no zsh translation.
 - `programs.fish.shellInit` (non-root users only) loads Homebrew's environment if Homebrew is
@@ -17,17 +17,113 @@ your login shell.
   `/etc/fish/functions/`, unless `config.fish` always defines a function of that name.
 - `nix-homebrew.enableFishIntegration` defaults to false: it would load Homebrew after your config,
   in interactive shells only.
-- Anything that looked like a secret is replaced in `mac2nix.fish` by a `# mac2nix: ... withheld
-  (sensitive)` comment: a function, a line, a whole block, or the rest of the file when the part left
-  out could have ended it early (`exit`, `return`, `exec`). Set those values yourself.
-- It only runs for a fish scan. A zsh or bash scan, a scan without the fish source in it, or one that found
-  no fish configuration is skipped and `generate` says so; scan again. A `shell.nix` from an earlier run stays imported.
+- Anything that looked like a secret is replaced in `mac2nix.fish` by a `# mac2nix: ... withheld`
+  comment, together with the code that depended on it: a line, a function, a whole block, or the rest
+  of the file when the part left out could have ended it early (`exit`, `return`, `exec`). Set those
+  values yourself.
+- It only runs for a fish scan. A zsh or bash scan, a scan without the fish source in it, or one that
+  found no fish configuration is skipped and `generate` says so; scan again. A `shell.nix` from an
+  earlier run stays imported.
 - `generate` never changes your login shell.
 
-## 1. Build without switching
+## What is not carried over
 
-Keep everything these checks create outside the flake directory: Nix copies that directory into the
-world-readable `/nix/store`.
+`conf.d/` snippets and their contents, files that `config.fish` sources (see below), universal variables
+(`set -U`, kept in `fish_variables`), plugin managers (fisher, oh-my-fish) and their plugins, and
+completions. The scan lists the `conf.d` files, sourced files and frameworks it found as comments.
+Autoload functions that use names outside `[A-Za-z0-9_.+?=-]`, case-only name collisions, and
+functions that hold a redacted value or call something withheld are listed as comments instead.
+
+One part of a sourced file does travel: a function that the file defines unconditionally is written to
+`/etc/fish/functions/`, unless `config.fish` always defines one of that name or there is a function file of
+that name. It is then available even where `config.fish` would not have sourced the file.
+
+`mac2nix validate` reads `~/.config/fish` and the VM account's login shell, so its shell score
+says little about `/etc/fish`. Use the gates here instead.
+
+## 1. Read all of `shell.nix`
+
+Do this before building, committing or pushing. Building copies the file into `/nix/store`, which every
+account on the Mac can read, and gate 3 runs what is in it.
+
+```sh
+grep -nE '^\s*#\s*not (ported|automated)' hosts/darwin/<host>/shell.nix
+grep -n 'mac2nix: ' hosts/darwin/<host>/shell.nix
+grep -nE 'status (filename|dirname)|source |^\s*\. |; *\. ' hosts/darwin/<host>/shell.nix
+grep -n '/Users/' hosts/darwin/<host>/shell.nix
+grep -nEi 'token|secret|passw|bearer|authorization|credential|api[_-]?key|pwd|session|cookie| login | -u | -p| -a |//[^ ]*:[^ ]*@' hosts/darwin/<host>/shell.nix
+```
+
+Then read the whole file. Check:
+
+- Every `not ported` and `not automated` comment: each is something you must handle yourself.
+  `[not captured]` means the scan saw it but could not read it, for example a file over 256 KiB or a
+  `functions` directory without read permission.
+- Every `# mac2nix: ... withheld` comment: supply the value another way (for example from your password
+  manager at shell start). `(sensitive)` marks the secret itself, `(depends on a withheld part)` code that
+  used it and went with it; put that back once the value is available. A function that only reads a withheld
+  variable stays, though calls to it in `config.fish` after that variable are withheld: check what it does
+  when the variable is empty, above all with paths (`rm -rf "$dir"/*`). Code in sourced files, `conf.d`,
+  event handlers and commands built at run time (`$cmd`) is not checked for such dependencies.
+- `source` and `.` lines, and paths built from `(status filename)` or `(status dirname)`:
+  `mac2nix.fish` is read from `/etc/fish`, so those paths no longer point into `~/.config/fish`, and
+  sourced files are not carried over, apart from their functions. The comments list only sourced files
+  with a literal path; one computed at run time (`source $dir/x.fish`, `for f in *.fish; . $f; end`) is
+  not listed. Copy what you need, or change the line.
+- Functions that came with a plugin: they travel without the plugin's `conf.d` part, so they may miss
+  the variables and event handlers it sets up. Reinstall the plugin instead.
+- Commands that need a tool the target does not have (`starship init fish | source`).
+- `/Users/<old name>` paths: the target account may have a different name.
+- Anything that looks like a credential. Redaction goes by names and known shapes. It does not catch:
+  - a password passed by a short flag to a tool other than `curl`, `wget`, `mysql`, `sshpass`,
+    `docker login`, `podman login`, `redis-cli` and `htpasswd` (`http -a`, `openssl -k`,
+    `sqlcmd -P`, `security ... -w`);
+  - a secret passed by position to a tool other than `vault login`, `ngrok authtoken`,
+    `ngrok config add-authtoken`, `networksetup -setairportnetwork` and `htpasswd`. Inside quotes, as in
+    `alias vl 'vault login SECRET'`, those are caught only when the value looks like a token;
+  - a short token used as the user name of a URL, without a password: `https://TOKEN@host` with fewer
+    than 20 characters;
+  - the value of a name whose only hint is `session`, `cookie`, `private` or a bare `pat`, when it does not
+    look like a token (16 or more characters with a digit, no spaces or slashes); for lower-case names
+    ending in `_pwd` or `_pat`, fewer than 8 characters or no digit; an unquoted `PWD=SECRET` argument;
+  - a secret that reaches a sensitive name through an innocent one:
+    `for t in SECRET; set -gx API_TOKEN $t; end`, or a value kept in an innocently named variable;
+  - a secret compared or piped: `test "$API_TOKEN" = SECRET`,
+    `echo SECRET | gh auth login --with-token`, or filled in by `printf "API_TOKEN=%s" SECRET`;
+  - a function that prints one: `function get_token; echo SECRET; end`;
+  - prose without `:` or `=`: `# the password is SECRET`, netrc lines;
+  - passwords containing `/` inside a URL, and `$PREFIXsecret` (read as a variable reference).
+
+  The reverse also happens, so expect some missing values. These parts of a name hide any literal value,
+  also a harmless one: `token`, `secret`, `password`, `passwd`, `pswd`, `passphrase`, `passcode`, `credential`,
+  `auth` and `apikey` anywhere; `key` and `pass` at the end of a word (`SORT_KEY`, but not `KEYMAP`); the words
+  `cred`, `creds`, `bearer`, `jwt` and `pw`; and `PWD` or `PAT` as the last word of a longer name that is not all lower
+  case (`MYSQL_PWD`).
+
+There are two ways to fix a problem, here and in every later gate. Repeat this gate after either:
+
+- Edit `hosts/darwin/<host>/shell.nix`. Do **not** rerun `generate` afterwards: it rewrites `shell.nix`
+  and drops your edits.
+- Edit the fish config on the source Mac, then scan and generate again. Run mac2nix the way you did before
+  (`uv run mac2nix` from its checkout), and keep the scan outside the flake directory:
+
+  ```sh
+  mkdir -p ~/mac2nix-verify
+  mac2nix scan -o ~/mac2nix-verify/scan.json
+  mac2nix generate <flake directory> --hostname <host> --domains shell --scan-file ~/mac2nix-verify/scan.json
+  ```
+
+  Keep that file: once `~/.config/fish` is moved aside (gate 5), a scan of this Mac no longer finds
+  your config.
+
+If you find a credential after building, committing or pushing, rotate it. It stays in `/nix/store` and in
+git history after you delete the line.
+
+## 2. Build without switching
+
+Keep everything these checks create outside the flake directory: Nix copies that directory into
+`/nix/store`. If it is a git repository, `git add` new files such as `shell.nix` first, because Nix ignores
+untracked files.
 
 ```sh
 mkdir -p ~/mac2nix-verify/home
@@ -38,30 +134,16 @@ grep fish ~/mac2nix-verify/result/etc/shells
 ```
 
 Expected: the build succeeds, `find` prints **nothing**, and `grep` prints
-`/run/current-system/sw/bin/fish`. In the system derivation `result/etc` points at
-`<etc-derivation>/etc` and `result/sw` at the system path, which holds `bin/fish`. `find` exits 0
-even when a file is broken, so any output at all is the failure.
+`/run/current-system/sw/bin/fish`. `find` exits 0 even when a file is broken, so any output at all is the
+failure.
 
-On failure: output names the file and line. There are two ways to fix it, here and in every later gate:
+On failure: output names the file and line. Fix it as in gate 1 and rebuild. If the build fails while
+fetching something from the network, rerun it.
 
-- Edit `hosts/darwin/<host>/shell.nix` and rebuild. Do **not** rerun `generate` afterwards: it
-  rewrites `shell.nix` and drops your edits.
-- Edit the fish config on the source Mac, scan and generate again, and rebuild. Run mac2nix the way you
-  did before (`uv run mac2nix` from its checkout), and keep the scan outside the flake directory:
+## 3. Source the built file in a scratch shell
 
-  ```sh
-  mac2nix scan -o ~/mac2nix-verify/scan.json
-  mac2nix generate <flake directory> --hostname <host> --domains shell --scan-file ~/mac2nix-verify/scan.json
-  ```
-
-  Keep that file: once `~/.config/fish` is moved aside (gate 5), a scan of this Mac no longer finds
-  your config.
-
-If the flake directory is a git repository, `git add` new files such as `shell.nix` before building:
-Nix ignores untracked files. Do not commit or push before gate 3. If the build fails while fetching
-something from the network, rerun it.
-
-## 2. Source the built file in a scratch shell
+This runs your `config.fish` for real, with an empty home directory. Commands with absolute paths still act
+on this Mac.
 
 Create `~/mac2nix-verify/verify.fish`. Edit the names on the last lines to ones you know exist:
 
@@ -105,92 +187,16 @@ is missing, your config left early with `exit` or `return`.
   `set -q EDITOR; or set -gx EDITOR vim` therefore does nothing on the target; set the variable
   without the test, or set `environment.variables.EDITOR` in the flake.
 - `PATH` starts from nix-darwin's list. Other entries in `/etc/paths.d` are not loaded.
+- `command not found` or `Unknown command` means a tool your config uses (`starship`, `zoxide`, `direnv`)
+  is not installed on this Mac. Add it to the flake or remove the line. Do not install it with `brew` by
+  hand: the switch removes Homebrew packages the flake does not list (gate 5).
+- `Error encountered while sourcing file` means `config.fish` sources a file that is not carried over. Copy
+  the file to the same place under `~/mac2nix-verify/home` to test with it, and plan to put it in the real
+  place too (gate 5), or remove the line.
 
-This runs your `config.fish` for real. An error such as `command not found` or `Unknown command`
-means a tool it uses (`starship`, `zoxide`, `direnv`) is not installed on this Mac; add it to the
-flake or remove the line. Do not install it with `brew` by hand: the switch removes Homebrew packages
-the flake does not list (gate 5). Without the tool the rest of that line's block does not run.
-
-`Error encountered while sourcing file` means `config.fish` sources a file that is not carried over. Copy
-the file to the same place under `~/mac2nix-verify/home` to test with it, and plan to put it in the real
-place too (gate 5), or remove the line.
-
-On failure: read the first error; it points at a line in `mac2nix.fish` or names the missing file.
-Go back to the flake directory for the next gate. `~/mac2nix-verify` can hold copies of secrets: delete it
-when you are done.
-
-## 3. Read all of `shell.nix` before committing or pushing
-
-Redaction is heuristic and `/nix/store` is world-readable, so do this before the file leaves
-the machine.
-
-```sh
-grep -nE '^\s*#\s*not (ported|automated)' hosts/darwin/<host>/shell.nix
-grep -n 'mac2nix: ' hosts/darwin/<host>/shell.nix
-grep -nE 'status (filename|dirname)|source |^\s*\. |; *\. ' hosts/darwin/<host>/shell.nix
-grep -n '/Users/' hosts/darwin/<host>/shell.nix
-grep -nEi 'token|secret|passw|bearer|authorization|credential|api[_-]?key|pwd|session|cookie| login | -u | -p| -a ' hosts/darwin/<host>/shell.nix
-```
-
-Then read the whole file. Check:
-
-- Every `not ported` and `not automated` comment: each is something you must handle yourself.
-  `[not captured]` means the scan saw it but could not read it, for example a file over 256 KiB or a
-  `functions` directory without read permission.
-- Every `# mac2nix: ... withheld (sensitive)` comment: supply the value another way (for example from
-  your password manager at shell start), and check that nothing after it depended on it.
-- `source` and `.` lines, and paths built from `(status filename)` or `(status dirname)`:
-  `mac2nix.fish` is read from `/etc/fish`, so those paths no longer point into `~/.config/fish`, and
-  sourced files are not carried over, apart from their functions. The comments list only sourced files with a literal path; one
-  computed at run time (`source $dir/x.fish`, `for f in *.fish; . $f; end`) is not listed.
-  Copy what you need, or change the line.
-- Functions that came with a plugin: they travel without the plugin's `conf.d` part, so they may miss
-  the variables and event handlers it sets up. Reinstall the plugin instead.
-- Commands that need a tool the target does not have (`starship init fish | source`).
-- `/Users/<old name>` paths: the target account may have a different name.
-- Anything that looks like a credential. Redaction goes by names and known shapes. It does not catch:
-  - a password passed by a short flag to a tool other than `curl`, `wget`, `mysql`, `sshpass`,
-    `docker login`, `podman login`, `redis-cli` and `htpasswd` (`http -a`, `openssl -k`,
-    `sqlcmd -P`, `security ... -w`);
-  - a secret passed by position to a tool other than `vault login`, `ngrok authtoken`,
-    `ngrok config add-authtoken`, `networksetup -setairportnetwork` and `htpasswd`. Inside quotes, as in
-    `alias vl 'vault login SECRET'`, those are caught only when the value looks like a token;
-  - a short token used as the user name of a URL, without a password: `https://TOKEN@host` with fewer
-    than 20 characters;
-  - the value of a name whose only hint is `session`, `cookie`, `private` or a bare `pat`, when it does not
-    look like a token (16 or more characters with a digit, no spaces or slashes); for lower-case names
-    ending in `_pwd` or `_pat`, fewer than 8 characters or no digit; an unquoted `PWD=SECRET` argument;
-  - a secret that reaches a sensitive name through an innocent one:
-    `for t in SECRET; set -gx API_TOKEN $t; end`, or a value kept in an innocently named variable;
-  - a secret compared or piped: `test "$API_TOKEN" = SECRET`,
-    `echo SECRET | gh auth login --with-token`, or filled in by `printf "API_TOKEN=%s" SECRET`;
-  - a function that prints one: `function get_token; echo SECRET; end`;
-  - prose without `:` or `=`: `# the password is SECRET`, netrc lines;
-  - passwords containing `/` inside a URL, and `$PREFIXsecret` (read as a variable reference).
-
-  The reverse also happens, so expect some missing values. These parts of a name hide any literal value,
-  also a harmless one: `token`, `secret`, `password`, `passwd`, `passphrase`, `passcode`, `credential`, `auth`
-  and `apikey` anywhere; `key` and `pass` at the end of a word (`SORT_KEY`, but not `KEYMAP`); the words `cred`,
-  `creds`, `bearer` and `pw`; and `PWD` or `PAT` as the last word of a longer name that is not all lower
-  case (`MYSQL_PWD`).
-
-On failure: fix it in one of the two ways from gate 1 and restart from there. A leaked credential means
-rotate it, not just delete it.
-
-## What is not carried over
-
-`conf.d/` snippets and their contents, files that `config.fish` sources (see below), universal variables
-(`set -U`, kept in `fish_variables`), plugin managers (fisher, oh-my-fish) and their plugins, and
-completions. The scan lists the `conf.d` files, sourced files and frameworks it found as comments.
-Autoload functions that use names outside `[A-Za-z0-9_.+?=-]`, case-only name collisions, and
-functions containing a redacted value are listed as comments instead.
-
-One part of a sourced file does travel: a function that the file defines unconditionally is written to
-`/etc/fish/functions/`, unless `config.fish` always defines one of that name or there is a function file of
-that name. It is then available even where `config.fish` would not have sourced the file.
-
-`mac2nix validate` reads `~/.config/fish` and the VM account's login shell, so its shell score
-says little about `/etc/fish`. Use the gates here instead.
+On failure: read the first error; it points at a line in `mac2nix.fish` or names the missing file. Go back
+to the flake directory for the next gate. `~/mac2nix-verify` can hold copies of secrets: delete it when you
+are done with gate 7.
 
 ## 4. Know the way back before switching
 
@@ -228,7 +234,7 @@ nix eval --raw .#darwinConfigurations.<host>.config.homebrew.brewfile
 ```
 
 Then either add what you want to keep to `homebrew.brews` and `homebrew.casks` in the flake, or set
-`cleanup = "none";` in that file. Rebuild (gate 1) after changing it.
+`cleanup = "none";` in that file. Rebuild (gate 2) after changing it.
 
 nix-homebrew also stops the switch with `An existing .../Library/Taps is in the way` when Homebrew
 already has taps on this Mac:
@@ -277,7 +283,7 @@ env -i HOME="$HOME" USER="$USER" TERM="$TERM" /run/current-system/sw/bin/fish -l
 
 Check, inside it: `alias` shows your aliases, `echo $<one of your variables>`,
 `functions -q <name>`, and `string join \n $PATH` has your directories in the order you expect.
-On failure: `exit`, fix it in one of the two ways from gate 1, rebuild and switch again.
+On failure: `exit`, fix it as in gate 1, rebuild and switch again.
 
 ## 7. Make fish your login shell
 
