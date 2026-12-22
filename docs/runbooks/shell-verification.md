@@ -1,0 +1,226 @@
+# Verifying a generated `shell.nix` before the first switch
+
+For someone who ran `mac2nix generate` on a fish machine and is about to switch the target Mac.
+Run the gates in order and stop at the first failure. Commands are POSIX (bash/zsh); from fish,
+start `bash` first. Run them in the flake directory you passed to `generate`. Replace `<host>`
+with the hostname you registered. Nothing before gate 5 changes the system, and only gate 7 changes
+your login shell.
+
+## 0. What `shell.nix` does
+
+- It ports your fish configuration **as fish**. There is no zsh translation.
+- `programs.fish.shellInit` (non-root users only) loads Homebrew's environment if Homebrew is
+  installed, puts `/etc/fish/functions` on the function path and sources `/etc/fish/mac2nix.fish`.
+  That file is your `config.fish` as scanned: conditionals, abbreviations, key bindings, repeated
+  `PATH` lines and local variables stay as written, and it runs on every shell start. Functions
+  defined in it travel with it. A function file in `~/.config/fish/functions` is written to
+  `/etc/fish/functions/`, unless `config.fish` always defines a function of that name.
+- `nix-homebrew.enableFishIntegration` defaults to false: it would load Homebrew after your config,
+  in interactive shells only.
+- Anything that looked like a secret is replaced in `mac2nix.fish` by a `# mac2nix: ... withheld
+  (sensitive)` comment: a function, a line, a whole block, or the rest of the file when the part left
+  out could have ended it early (`exit`, `return`, `exec`). Set those values yourself.
+- It only runs for a fish scan. A zsh or bash scan, or a scan without the fish source in it, is
+  skipped and `generate` says so; scan again. A `shell.nix` from an earlier run stays imported.
+- `generate` never changes your login shell.
+
+## 1. Build without switching
+
+```sh
+nix build .#darwinConfigurations.<host>.system --out-link result
+find -L result/etc/fish -name '*.fish' -exec result/sw/bin/fish --no-config --no-execute {} \;
+grep fish result/etc/shells
+```
+
+Expected: the build succeeds, `find` prints **nothing**, and `grep` prints
+`/run/current-system/sw/bin/fish`. In the system derivation `result/etc` points at
+`<etc-derivation>/etc` and `result/sw` at the system path, which holds `bin/fish`. `find` exits 0
+even when a file is broken, so any output at all is the failure.
+
+On failure: output names the file and line. Fix the generated file (or the source function),
+rerun `generate`, and rebuild. If the build fails while fetching something from the network,
+rerun it.
+
+## 2. Source the built file in a scratch shell
+
+Create `verify.fish` next to `result`. Edit the names on the last lines to ones you know exist:
+
+```fish
+for brew in /opt/homebrew/bin/brew /usr/local/bin/brew
+    test -x $brew; and $brew shellenv fish | source; and break
+end
+set -g fish_function_path $fish_function_path[1] (pwd)/result/etc/fish/functions $fish_function_path[2..-1]
+source result/etc/fish/mac2nix.fish
+echo reached the end
+alias
+abbr --show
+string join \n -- $PATH
+echo user paths: $fish_user_paths
+functions -q <a function you have>; and echo function-found
+```
+
+Run it with the environment a new terminal gets after the switch, not with the one of your current
+shell. `PATH` below is nix-darwin's default with `result/sw` in place of `/run/current-system/sw`:
+
+```sh
+mkdir -p scratch-home
+clean() {
+  env -i HOME="$PWD/scratch-home" USER="$USER" TERM="$TERM" EDITOR=nano PAGER='less -R' \
+    PATH="$PWD/scratch-home/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:$PWD/result/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    "$PWD/result/sw/bin/fish" --no-config "$@" verify.fish </dev/null >/dev/null
+}
+clean
+clean -i
+clean -l
+```
+
+Expected: all three print **nothing**; what you see here is standard error. Judge by that, not by the
+exit status, which is only that of the last command. Then drop `>/dev/null` and read the output:
+`reached the end`, your aliases, abbreviations and paths, and `function-found`. If `reached the end`
+is missing, your config left early with `exit` or `return`.
+
+- `--no-config` leaves `fish_add_path` entries out of `PATH`; read them from `$fish_user_paths`.
+  `fish_add_path` skips directories that do not exist, so they can differ from the old machine.
+- nix-darwin sets `EDITOR` to `nano` and `PAGER` to `less -R` before your config runs. A line such as
+  `set -q EDITOR; or set -gx EDITOR vim` therefore does nothing on the target; set the variable
+  without the test, or set `environment.variables.EDITOR` in the flake.
+- `PATH` starts from nix-darwin's list. Other entries in `/etc/paths.d` are not loaded.
+
+This runs your `config.fish` for real. An error such as `command not found` or `Unknown command`
+means a tool it uses (`starship`, `zoxide`, `direnv`) is not installed on this Mac; install it
+(in the flake or by hand) or remove the line. Without the tool the rest of that line's block does not run.
+
+On failure: read the first error; it points at a line in `mac2nix.fish`.
+
+## 3. Read all of `shell.nix` before committing or pushing
+
+Redaction is heuristic and `/nix/store` is world-readable, so do this before the file leaves
+the machine.
+
+```sh
+grep -nE '^\s*#\s*not (ported|automated)' hosts/darwin/<host>/shell.nix
+grep -n 'mac2nix: ' hosts/darwin/<host>/shell.nix
+grep -nE 'status (filename|dirname)|source |^\s*\. |; *\. ' hosts/darwin/<host>/shell.nix
+grep -n '/Users/' hosts/darwin/<host>/shell.nix
+grep -nEi 'token|secret|passw|bearer|authorization|credential|api[_-]?key| -u | -p' hosts/darwin/<host>/shell.nix
+```
+
+Then read the whole file. Check:
+
+- Every `not ported` and `not automated` comment: each is something you must handle yourself.
+  `[not captured]` means the scan saw it but could not read it, for example a file over 256 KiB.
+- Every `# mac2nix: ... withheld (sensitive)` comment: supply the value another way (for example from
+  your password manager at shell start), and check that nothing after it depended on it.
+- `source` and `.` lines, and paths built from `(status filename)` or `(status dirname)`:
+  `mac2nix.fish` is read from `/etc/fish`, so those paths no longer point into `~/.config/fish`, and
+  sourced files are not carried over. The comments list only sourced files with a literal path; one
+  computed at run time (`source $dir/x.fish`, `for f in *.fish; . $f; end`) is not listed.
+  Copy what you need, or change the line.
+- Functions that came with a plugin: they travel without the plugin's `conf.d` part, so they may miss
+  the variables and event handlers it sets up. Reinstall the plugin instead.
+- Commands that need a tool the target does not have (`starship init fish | source`).
+- `/Users/<old name>` paths: the target account may have a different name.
+- Anything that looks like a credential. Redaction goes by names and known shapes. It does not catch:
+  - a password passed by a short flag to an arbitrary tool (`docker login -p`, `redis-cli -a`,
+    `http -a`, `openssl -k`, `security ... -w`);
+  - a secret that reaches a sensitive name through an innocent one:
+    `for t in SECRET; set -gx API_TOKEN $t; end`, or a value kept in an innocently named variable;
+  - a secret compared or piped: `test "$API_TOKEN" = SECRET`,
+    `echo SECRET | gh auth login --with-token`;
+  - a function that prints one: `function get_token; echo SECRET; end`;
+  - prose without `:` or `=`: `# the password is SECRET`, netrc lines;
+  - passwords containing `/` inside a URL, and `$PREFIXsecret` (read as a variable reference).
+
+  The reverse also happens: values of names containing `key` or `auth` are redacted even when
+  harmless, so expect some missing values.
+
+On failure: edit the source config or the generated file, rerun `generate`, and restart from gate 1.
+A leaked credential means rotate it, not just delete it.
+
+## What is not carried over
+
+`conf.d/` snippets and their contents, files that `config.fish` sources, universal variables
+(`set -U`, kept in `fish_variables`), plugin managers (fisher, oh-my-fish) and their plugins, and
+completions. The scan lists the `conf.d` files, sourced files and frameworks it found as comments.
+Autoload functions that use names outside `[A-Za-z0-9_.+?=-]`, case-only name collisions, and
+functions containing a redacted value are listed as comments instead.
+
+`mac2nix validate` reads `~/.config/fish` and the VM account's login shell, so its shell score
+says little about `/etc/fish`. Use the gates here instead.
+
+## 4. Know the way back before switching
+
+Keep two terminal windows open that do not depend on this configuration:
+
+```sh
+/bin/zsh -f
+result/sw/bin/fish --no-config
+```
+
+Both start without reading any config. To undo a switch:
+
+- After the **first** switch there is no earlier generation to roll back to. Remove nix-darwin:
+
+  ```sh
+  sudo nix --extra-experimental-features "nix-command flakes" run nix-darwin#darwin-uninstaller
+  ```
+
+  If that cannot be fetched, use the installed copy: `sudo /run/current-system/sw/bin/darwin-uninstaller`.
+  If fish is your login shell by then, run `chsh -s /bin/zsh` first: its path disappears.
+- After any **later** switch: `sudo /run/current-system/sw/bin/darwin-rebuild --rollback`.
+
+Then move `~/.config/fish` back if you moved it aside in gate 5.
+
+## 5. Switch (you run this)
+
+If this Mac already has a `~/.config/fish`, move it aside right before switching:
+
+```sh
+mv ~/.config/fish ~/.config/fish.before-mac2nix
+```
+
+fish reads it after `/etc/fish`. Left in place, your config runs twice and the old functions hide the
+ported ones. The parts listed under "What is not carried over" exist only in the moved directory: copy
+back the `conf.d` snippets, `completions`, `fish_variables` and sourced files you still want, but
+not `config.fish` or `functions`.
+
+First time on this Mac (nix-darwin is not installed yet):
+
+```sh
+sudo nix run nix-darwin/master#darwin-rebuild -- switch --flake .#<host>
+```
+
+Afterwards: `sudo /run/current-system/sw/bin/darwin-rebuild switch --flake .#<host>`.
+
+nix-darwin refuses to overwrite an `/etc` file whose content it does not recognize (typically
+`/etc/shells` if you edited it). It prints `Unexpected files in /etc, aborting activation` and
+lists the files. Read each one, and if nothing in it matters, rename it as the message
+instructs (`sudo mv /etc/shells /etc/shells.before-nix-darwin`), then run the switch again.
+On other failures, go back as described in gate 4.
+
+## 6. Try the new fish without making it your login shell
+
+Start it the way a new terminal does, without the variables of your current shell:
+
+```sh
+env -i HOME="$HOME" USER="$USER" TERM="$TERM" /run/current-system/sw/bin/fish -l
+```
+
+Check, inside it: `alias` shows your aliases, `echo $<one of your variables>`,
+`functions -q <name>`, and `string join \n $PATH` has your directories in the order you expect.
+On failure: `exit`, fix, rerun `generate`, rebuild and switch again.
+
+## 7. Make fish your login shell
+
+mac2nix never does this. The scaffold's `users.users.<name>.shell` has no effect unless the user
+is in `users.knownUsers`, and you should not add your own account there.
+
+```sh
+grep fish /etc/shells
+chsh -s /run/current-system/sw/bin/fish
+dscl . -read /Users/$USER UserShell
+```
+
+Expected: the first prints `/run/current-system/sw/bin/fish`; only if it does, run `chsh`;
+the last prints `UserShell: /run/current-system/sw/bin/fish`. Keep the gate 4 windows open
+and log in fresh in a new window before closing them. To undo: `chsh -s /bin/zsh`.

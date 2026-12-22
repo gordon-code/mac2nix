@@ -39,9 +39,12 @@ sops-nix age key behind a mandatory backup-confirmation prompt. `generate`
 scans the current machine (or replays a `mac2nix scan` JSON file via
 `--scan-file`) and writes that host's curated `preferences.nix` — bundling a
 personal desktop wallpaper image under that host's `assets/` directory when
-one is set — updating `configuration.nix`'s generated-imports section. It's
-safely re-runnable and supports `--domains` to select which domains to
-generate (currently just `preferences`; more are added incrementally).
+one is set — and, for a fish login shell, `shell.nix` (your `config.fish` and
+functions carried over as fish, with anything that looks like a secret replaced
+by a comment; review it before committing or pushing it) — updating
+`configuration.nix`'s generated-imports section. It's safely re-runnable and
+supports `--domains` to select which domains to generate. The default is
+`preferences,shell`; use `--domains shell` for the shell only.
 
 Anything `generate` can't apply automatically shows up as a `# not automated:`
 comment in the generated file, prefixed with why: `[sensitive]` (a value
@@ -49,7 +52,8 @@ that's deliberately never captured), `[coverage gap]` (no nix-darwin option
 exists yet), `[hardware-dependent]` (the target machine's support for the
 setting can't be known until activation time), or `[out of scope]` (outside
 this generator's current scope). Review these and apply them manually where
-needed.
+needed. Before the first switch with a generated `shell.nix`, follow
+[docs/runbooks/shell-verification.md](docs/runbooks/shell-verification.md).
 
 ## License
 
