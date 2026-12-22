@@ -48,7 +48,7 @@ from mac2nix.models.files import DotfileEntry, FontEntry
 from mac2nix.models.preferences import PreferencesDomain, PreferenceValue
 from mac2nix.models.services import LaunchAgentEntry, LaunchAgentSource, ShellConfig
 from mac2nix.scanners._fish import redact_fish_source
-from mac2nix.scanners._utils import REDACTED, contains_sensitive_pattern, is_sensitive_shell_name
+from mac2nix.scanners._utils import REDACTED, contains_sensitive_pattern, holds_secret
 
 
 class ClassificationTier(IntEnum):
@@ -131,7 +131,7 @@ def _redact_sensitive_dict_entries(entries: dict[str, str]) -> tuple[dict[str, s
 def _redact_fish_entries(entries: dict[str, str]) -> tuple[dict[str, str], bool]:
     """Fish aliases/env vars: a sensitive name hides its value; otherwise only secret-shaped parts of it go."""
     result = {
-        key: REDACTED if is_sensitive_shell_name(key) else redact_fish_source(value) for key, value in entries.items()
+        key: REDACTED if holds_secret(key, value) else redact_fish_source(value) for key, value in entries.items()
     }
     return result, result != entries
 

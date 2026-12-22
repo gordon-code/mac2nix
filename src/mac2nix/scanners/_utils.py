@@ -16,7 +16,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from xml.etree import ElementTree
 
 logger = logging.getLogger(__name__)
@@ -334,7 +334,7 @@ SENSITIVE_VALUE_PREFIX_RE = re.compile(
     r"|(?i:bearer)[ \t]++(?=[A-Za-z._~+/=-]{0,64}[0-9])[A-Za-z0-9._~+/=-]{8,}+"
     r")"
     r"|-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"
-    r"|(?<=://)[^\s/:@'\";]*+:(?!\$)[^\s/@'\";]++(?=@)"
+    r"|(?<=://)[^\s/:@'\";(\[?<]*+:(?!\$)[^\s/@'\";]++(?=@)"
     r"|(?<=://)(?!\$)[^\s/:@'\";]{20,}+(?=@)"
 )
 
@@ -379,10 +379,13 @@ def contains_sensitive_pattern(text: str) -> bool:
 
 # Shell names are judged word by word (`API_KEY` and `apiKey` are both "api", "key"). The first
 # set counts as a whole word, the parts anywhere in a word (GITHUBTOKEN), the endings at its end
-# (APIKEY, DBPASS).
-_SECRET_WORDS = frozenset({"bearer", "cookie", "cookies", "cred", "creds", "pat", "private", "pw", "session"})
+# (APIKEY, DBPASS). `pwd` counts only at the end of a longer name: elsewhere it is the directory.
+_SECRET_WORDS = frozenset({"bearer", "cred", "creds", "pw"})
 _SECRET_PARTS = ("token", "secret", "password", "passwd", "passphrase", "passcode", "credential", "apikey", "auth")
-_SECRET_ENDINGS = ("key", "pass", "pwd")
+_SECRET_ENDINGS = ("key", "pass")
+_SECRET_LAST_WORD_RE = re.compile(r"(?:\w pat|\bg(?:h|it|ithub|itlab)pat|\wpwd|\w pwd)[0-9]*$")
+# Words with an everyday meaning as well (`set session main`): they need a value that looks like a token.
+_WEAK_WORDS = frozenset({"cookie", "pat", "private", "session"})
 _ORDINARY_WORDS = frozenset(
     {"author", "monkey", "turkey", "donkey", "hotkey", "whiskey", "hockey", "jockey"}
     | {"compass", "encompass", "bypass", "trespass", "surpass", "overpass", "underpass"}
@@ -394,23 +397,38 @@ _KEYBOARD_KEY_RE = re.compile(
     r"|(?<=tmux )keys?$"
     r"|^fzf (?!api )(?:\w+ )*?keys?(?=$| (?:opts|options|command)$)"
 )
+# 16 or more characters with a digit and without a slash. The look-ahead is bounded to keep a search linear.
+OPAQUE_VALUE = r"(?=[^\s/'\"\\\0=:;,&()$]{0,256}[0-9])[^\s/'\"\\\0=:;,&()$]{16,}+(?!/)"
+_OPAQUE_WORD_RE = re.compile(r"(?<![^\s'\"=:;,&()])" + OPAQUE_VALUE)
 
 
 @functools.lru_cache(maxsize=4096)
-def is_sensitive_shell_name(name: str) -> bool:
-    """Whether a shell variable, alias or option name suggests its value is a secret."""
+def shell_name_hint(name: str) -> Literal["strong", "weak"] | None:
+    """How strongly a shell variable, alias or option name suggests that its value is a secret."""
     if name.lower().replace("-", "_") in _ORDINARY_NAMES:
-        return False
-    segments = [part.lower() for part in _NON_ALNUM_RE.split(name)]
-    for words in (segments, _tokenize(name)):
-        for numbered in _KEYBOARD_KEY_RE.sub("", " ".join(words)).split():
+        return None
+    hint = None
+    for words in ([part.lower() for part in _NON_ALNUM_RE.split(name)], _tokenize(name)):
+        text = _KEYBOARD_KEY_RE.sub("", " ".join(words)).strip()
+        if _SECRET_LAST_WORD_RE.search(text):
+            return "strong"
+        for numbered in text.split():
             word = numbered.rstrip("0123456789")
             singular = word if word.endswith("ss") else word.removesuffix("s")
-            if singular not in _ORDINARY_WORDS and (
-                word in _SECRET_WORDS or any(p in word for p in _SECRET_PARTS) or singular.endswith(_SECRET_ENDINGS)
-            ):
-                return True
-    return False
+            if singular in _ORDINARY_WORDS:
+                continue
+            if word in _SECRET_WORDS or any(p in word for p in _SECRET_PARTS) or singular.endswith(_SECRET_ENDINGS):
+                return "strong"
+            if singular in _WEAK_WORDS:
+                hint = "weak"
+    return hint
+
+
+def holds_secret(name: str, value: str) -> bool:
+    """Whether *value*, given to a shell variable, alias or option called *name*, is likely a secret."""
+    hint = shell_name_hint(name)
+    looks_like_token = hint == "weak" and (REDACTED in value or _OPAQUE_WORD_RE.search(value) is not None)
+    return hint == "strong" or looks_like_token
 
 
 def redact_sensitive_keys(data: dict[str, Any]) -> None:

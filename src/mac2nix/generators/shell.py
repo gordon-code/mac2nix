@@ -328,6 +328,8 @@ def _not_captured(scanned: ShellConfig, source: str) -> list[str]:
     notes: list[str] = []
     if scanned.rc_files and scanned.config_source is None:
         notes.append("[not captured] config.fish: unreadable or too large when it was scanned")
+    if scanned.functions_unreadable:
+        notes.append("[not captured] the functions directory: unreadable when it was scanned")
     names = [name for name in scanned.functions if name not in scanned.function_bodies]
     if names:  # a function defined inside another one, or only on a condition, has no body of its own
         texts = (source, *scanned.function_bodies.values())

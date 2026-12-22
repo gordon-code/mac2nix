@@ -224,6 +224,14 @@ def generate_all(system_state: SystemState, output_dir: Path, hostname: str, dom
             skipped["shell"] = unsupported_shell_reason(shell.shell_type)
         elif "config_source" not in shell.model_fields_set:
             skipped["shell"] = "this scan predates fish source capture; run `mac2nix scan` again"
+        elif not (
+            shell.rc_files
+            or shell.config_source
+            or shell.functions
+            or shell.function_bodies
+            or shell.functions_unreadable
+        ):
+            skipped["shell"] = "no fish configuration was found in the scan"
         else:
             shell_result = generate_shell(shell)
             (host_dir / "shell.nix").write_text(shell_result.rendered)

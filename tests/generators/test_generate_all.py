@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -376,11 +377,39 @@ class TestGenerateAllShell:
         assert "mac2nix scan" in result.skipped["shell"]
         assert not (host_dir / "shell.nix").exists()
 
+    def test_a_scan_that_found_nothing_does_not_replace_an_earlier_shell_nix(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+        generate_all(_shell_state(_fish_shell()), output_dir, "myhost", {"shell"})
+        earlier = (host_dir / "shell.nix").read_text()
+        empty = ShellConfig(shell_type="fish", config_source=None)
+
+        result = generate_all(_shell_state(empty), output_dir, "myhost", {"shell"})
+
+        assert result.ran == set()
+        assert result.skipped["shell"].startswith("no fish configuration was found in the scan")
+        assert (host_dir / "shell.nix").read_text() == earlier
+
+    @pytest.mark.parametrize(
+        "found", [{"rc_files": [Path("/h/config.fish")]}, {"functions": ["big"]}, {"functions_unreadable": True}]
+    )
+    def test_a_scan_that_could_not_read_what_it_found_is_rendered_with_notes(
+        self, tmp_path: Path, found: dict[str, Any]
+    ) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+        shell = ShellConfig(shell_type="fish", config_source=None, **found)
+
+        result = generate_all(_shell_state(shell), output_dir, "myhost", {"shell"})
+
+        assert result.ran == {"shell"}
+        assert "# not ported: [not captured]" in (host_dir / "shell.nix").read_text()
+
     def test_a_scan_file_round_trip_keeps_the_source_capture_marker(self, tmp_path: Path) -> None:
         output_dir = tmp_path / "repo"
         _register_fake_host(output_dir, "myhost")
         scan_file = tmp_path / "scan.json"
-        _shell_state(ShellConfig(shell_type="fish")).to_json(scan_file)
+        _shell_state(ShellConfig(shell_type="fish", rc_files=[Path("/h/config.fish")])).to_json(scan_file)
 
         result = generate_all(SystemState.from_json(scan_file), output_dir, "myhost", {"shell"})
 

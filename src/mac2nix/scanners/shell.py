@@ -22,7 +22,7 @@ from mac2nix.scanners._fish import (
     statements,
     unquote,
 )
-from mac2nix.scanners._utils import REDACTED, SENSITIVE_VALUE_PREFIX_RE, is_sensitive_shell_name, run_command
+from mac2nix.scanners._utils import REDACTED, SENSITIVE_VALUE_PREFIX_RE, holds_secret, run_command
 from mac2nix.scanners.base import BaseScannerPlugin, register
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,7 @@ _RC_FILES: dict[str, list[str]] = {
 _MAX_SOURCE_BYTES = 256 * 1024
 
 _ALIAS_PATTERN = re.compile(r"^alias\s+(\S+?)=(.+)$")
+_SENSITIVE_PARTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH")
 _EXPORT_PATTERN = re.compile(r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
 _PATH_EXPORT = re.compile(r"^export\s+PATH=(.+)$")
 # Line-by-line parsing — may false-positive inside heredocs, which is acceptable
@@ -60,6 +61,7 @@ class _ParsedShellData:
     functions: list[str] = field(default_factory=list)
     function_bodies: dict[str, str] = field(default_factory=dict)
     always_defined: set[str] = field(default_factory=set)  # functions that hide an autoload file of their name
+    functions_unreadable: bool = False
     config_source: str | None = None
     sourced_files: list[Path] = field(default_factory=list)
     dynamic_commands: list[str] = field(default_factory=list)
@@ -126,10 +128,11 @@ def _fish_export(statement: Statement, parsed: _ParsedShellData) -> None:
     name = unquote(statement.words[first])
     if not _FISH_ENV_NAME.fullmatch(name):
         return
-    if is_sensitive_shell_name(name):
+    value = " ".join(statement.words[first + 1 :])
+    if holds_secret(name, value):
         logger.debug("Skipping sensitive env var: %s", name)
         return
-    parsed.env_vars[name] = _fish_value(" ".join(statement.words[first + 1 :]))
+    parsed.env_vars[name] = _fish_value(value)
 
 
 def _fish_add_path(statement: Statement, parsed: _ParsedShellData) -> None:
@@ -182,7 +185,13 @@ class ShellScanner(BaseScannerPlugin):
         if shell_type == "fish":
             func_dir = self._get_fish_config_dir(home) / "functions"
             if func_dir.is_dir():
-                for func_file in sorted(func_dir.glob("*.fish")):
+                try:
+                    func_files = sorted(path for path in func_dir.iterdir() if path.match("*.fish"))
+                except OSError as exc:
+                    logger.warning("Failed to list fish functions in %s: %s", func_dir, type(exc).__name__)
+                    func_files = []
+                    parsed.functions_unreadable = True
+                for func_file in func_files:
                     if func_file.stem not in parsed.functions:
                         parsed.functions.append(func_file.stem)
                     if func_file.stem not in parsed.always_defined and (source := _read_text(func_file)) is not None:
@@ -202,6 +211,7 @@ class ShellScanner(BaseScannerPlugin):
             aliases=parsed.aliases,
             functions=parsed.functions,
             function_bodies=parsed.function_bodies,
+            functions_unreadable=parsed.functions_unreadable,
             config_source=parsed.config_source,
             env_vars=parsed.env_vars,
             conf_d_files=conf_d_files,
@@ -388,7 +398,7 @@ class ShellScanner(BaseScannerPlugin):
         match = _EXPORT_PATTERN.match(line)
         if match:
             key = match.group(1)
-            if is_sensitive_shell_name(key):
+            if any(part in key.upper() for part in _SENSITIVE_PARTS) or holds_secret(key, match.group(2)):
                 logger.debug("Skipping sensitive env var: %s", key)
                 return
             parsed.env_vars[key] = match.group(2).strip("'\"")
@@ -422,7 +432,9 @@ class ShellScanner(BaseScannerPlugin):
             fish_plugins = fish_config / "fish_plugins"
             if fish_plugins.is_file():
                 try:
-                    lines = SENSITIVE_VALUE_PREFIX_RE.sub(REDACTED, fish_plugins.read_text()).splitlines()
+                    lines = SENSITIVE_VALUE_PREFIX_RE.sub(
+                        REDACTED, fish_plugins.read_text(encoding="utf-8", errors="replace")
+                    ).splitlines()
                     plugins = [line.strip() for line in lines if line.strip()]
                 except OSError:
                     plugins = []

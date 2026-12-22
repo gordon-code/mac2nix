@@ -15,10 +15,12 @@ from dataclasses import dataclass, field
 from operator import itemgetter
 
 from mac2nix.scanners._utils import (
+    OPAQUE_VALUE,
     PRIVATE_KEY_RE,
     REDACTED,
     SENSITIVE_VALUE_PREFIX_RE,
-    is_sensitive_shell_name,
+    holds_secret,
+    shell_name_hint,
 )
 
 Span = tuple[int, int]
@@ -45,6 +47,7 @@ _FUNCTION_VALUE_OPTIONS = frozenset(
 _VARREF = r"\$[A-Za-z_]\w*(?:\[[^\]]*\])?"
 _FIXED = re.compile(rf"(?:{_VARREF}|\b(?:bearer|basic|token|digest|negotiate)\b|[\s:/@,'\"\\\0])*+", re.IGNORECASE)
 _SUB_INDEX = re.compile(r"\[(?:\d+|\$\w+|[\s.-])*+\]")
+_ARRAY_INDEX = re.compile(r"\[[^\[\]]*\]$")
 _SHORT_FLAG = re.compile(r"-[A-Za-z]")
 _DEFAULT_OPTION = re.compile(r"--?(?:default|fallback|placeholder)(?:-\w+)*(?:=(.*))?", re.DOTALL)
 # Commands whose output can be a literal taken from their own arguments.
@@ -52,7 +55,10 @@ _PRINTERS = frozenset(
     {"echo", "printf", "env", "base64", "eval", "sh", "bash", "zsh", "dash", "ksh", "fish"}
     | {"python", "perl", "ruby", "node", "osascript"}
 )
-_PROSE_NAMES = frozenset({"session", "private"})  # before a colon these are prose, unlike cookie
+# Commands that run the command in their arguments, and commands that print matching parts of their input.
+_WRAPPERS = frozenset({"command", "builtin", "sudo", "nohup", "time", "xargs"})
+_MATCHERS = frozenset({"grep", "egrep", "fgrep", "rg"})
+_REDIRECTION = re.compile(r"(?:<(?!<)|[0-9&]?>>?[?|]?&?)(.*)", re.DOTALL)
 _LONG_OPTION = re.compile(r"--[A-Za-z][\w-]*")
 _ABBR_TAKES_VALUE = frozenset({"-p", "--position", "-r", "--regex", "-f", "--function", "-c", "--command"})
 # `name: value` / `name=value` anywhere in a word, quoted text or a comment (assignments, headers, JSON, URLs).
@@ -62,6 +68,8 @@ _FIRST_VALUE = {
     ":": re.compile(r"""[\\\0]*["'](?P<q>[^"'\\\0]*+)|(?P<h>[^"'\\\0\n]++)"""),
     "=": re.compile(r"""[\\\0]*["'](?P<q>[^"'\\\0]*+)|(?P<h>[^\s"'\\\0;,}&]++)"""),
 }
+_TOKEN_VALUE = re.compile(r"[\\\0'\"]*+" + OPAQUE_VALUE)
+_COOKIE_HEADERS = frozenset({"cookie", "set-cookie"})
 _VALUE_END = re.compile(r"""[\\\0"']*(?:$|(?=[\s;,}&)\]|]))""")
 _PROSE_QUOTE = re.compile(r"""(?<![^\s=(\[{,:\0])(?:"[^"]*"|'[^']*')(?![^\s;)\]},:\\\0])""")
 _CONTRACTION = re.compile(r"[A-Za-z]+'[A-Za-z]")  # don't, it's
@@ -71,7 +79,7 @@ _ANY = re.compile("")
 _USERINFO = re.compile(r"[^\s/:@]+:[^\s@]+@")  # name:password@host without a scheme
 _NAME_AND_PASSWORD = re.compile(r"\A(?!\d+:\d+\Z)[^\s:]+:(?!//).")
 _COOKIE_PAIR = re.compile("=")
-_HTPASSWD_FLAGS = re.compile(r"-[A-Za-z0-9]+")
+_NAMED_VALUE = re.compile(r"\w+=[^=]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +128,12 @@ _SETTERS = {
     "launchctl": ({"setenv"},),
     "tmux": ({"setenv", "set-environment"},),
 }
+# Commands that take a secret by position: the words that select the action, and the index of the secret after them.
+_POSITIONAL = {
+    "vault": [(({"login"},), 0)],
+    "ngrok": [(({"authtoken"},), 0), (({"config"}, {"add-authtoken"}), 0)],
+    "networksetup": [(({"-setairportnetwork"},), 2)],
+}
 
 
 @dataclass(slots=True)
@@ -133,8 +147,8 @@ class Command:
 
 
 def normalize_text(text: str) -> str:
-    """Drop NULs and convert CRLF/CR to LF; callers split on LF only."""
-    return text.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    """Drop NULs and a leading byte order mark, and convert CRLF/CR to LF; callers split on LF only."""
+    return text.replace("\x00", "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def unquote(word: str) -> str:
@@ -507,21 +521,34 @@ def _blank_subs(text: str, subs: list[Span]) -> str:
 
 
 def _is_safe_substitution(source: str, depth: int = 0) -> bool:
-    """Whether `(source)` is one command that computes its output instead of printing a literal from it."""
+    """Whether `(source)` is a command or pipeline that computes its output instead of printing a literal from it."""
     commands, comments = tokenize(source, 0, len(source))
-    if depth > _MAX_DEPTH or len(commands) != 1 or commands[0].op or comments:
+    if depth > _MAX_DEPTH or not commands or comments or {c.op for c in commands[:-1]} - {"|"} or commands[-1].op:
         return False
-    if not all(_is_safe_substitution(source[a:b], depth + 1) for a, b in commands[0].subs):
+    subs = [sub for command in commands for sub in command.subs]
+    if not all(_is_safe_substitution(source[a:b], depth + 1) for a, b in subs):
         return False
-    words = command_words(_blank_subs(source, commands[0].subs), commands[0])
-    first = _skip(words, frozenset({"command", "builtin"}))
+    source = _blank_subs(source, subs)
+    return all(_is_safe_stage(command_words(source, c), piped=index > 0) for index, c in enumerate(commands))
+
+
+def _is_safe_stage(words: list[str], *, piped: bool) -> bool:
+    """Whether one command of a substitution prints no literal of its own; *piped* when it reads the one before it."""
+    first = _skip(words, _WRAPPERS)
     if first >= len(words):
         return False
     name = posixpath.basename(unquote(words[first]))
-    operands = words[first + 1 :]
+    rest = iter(words[first + 1 :])
+    operands: list[str] = []
+    for word in rest:
+        if redirection := _REDIRECTION.fullmatch(word):  # to or from a file, whose name is no secret
+            if not redirection[1]:
+                next(rest, None)
+        else:
+            operands.append(word)
     if name == "string":  # literals other than separators could be the secret being assembled
         operands = [w for w in operands[1:] if not w.startswith("-")]
-    elif not _PRINTERS.isdisjoint({name, name.rstrip("0123456789.")}):
+    elif not _PRINTERS.isdisjoint({name, name.rstrip("0123456789.")}) or (piped and name in _MATCHERS):
         operands = [w for w in operands if not _SHORT_FLAG.fullmatch(w)]
     else:  # `--default VALUE` is printed when the command finds nothing
         found = [(_DEFAULT_OPTION.fullmatch(unquote(w)), i) for i, w in enumerate(operands)]
@@ -569,6 +596,17 @@ class _CommandRedactor:
             if not _exempt(self.text[start:end]):
                 self.out.append((start, end))
 
+    def redact_named(self, name: int, first: int, last: int) -> None:
+        """Redact words *first* to *last* when they are a secret, going by the name in word *name*."""
+        if first <= last <= self.last:
+            value = self.text[self.spans[first][0] : self.spans[last][1]]
+            if holds_secret(_ARRAY_INDEX.sub("", self.plain[name]), value):
+                self.redact(first, last)
+
+    def assigns(self, i: int) -> bool:
+        """Whether word *i* is the `NAME=value` of a variable or alias."""
+        return i < self.k or (self.k <= self.last and self.plain[self.k] in {"alias", "export"})
+
     def run(self) -> list[Span]:
         rules = {
             "set": self.set_rule,
@@ -585,8 +623,8 @@ class _CommandRedactor:
             following = self.plain[i + 1] if i < self.last else "-"
             if equals and name.lower().endswith("proxy") and _holds_userinfo(value):
                 self.redact(i, i)
-            elif _LONG_OPTION.fullmatch(word) and is_sensitive_shell_name(word) and not following.startswith("-"):
-                self.redact(i + 1, i + 1)
+            elif _LONG_OPTION.fullmatch(word) and not following.startswith("-"):
+                self.redact_named(i, i + 1, i + 1)
         if self.prose and "set" in self.plain[self.k + 1 : -1]:  # `e.g. set -gx NAME VALUE`
             i = self.plain.index("set", self.k + 1)
             if self.plain[i + 1].startswith("-"):
@@ -597,25 +635,23 @@ class _CommandRedactor:
         flags, i = split_flags(self.words, k + 1)
         if i > self.last or any(_SET_NO_ASSIGN.fullmatch(f) for f in flags):
             return
-        name = self.plain[i].split("[")[0]
-        proxy = name.lower().endswith("proxy") and any(map(_holds_userinfo, self.plain[i + 1 :]))
-        if proxy or is_sensitive_shell_name(name):
+        if self.plain[i].lower().endswith("proxy") and any(map(_holds_userinfo, self.plain[i + 1 :])):
             self.redact(i + 1, self.last)
+        self.redact_named(i, i + 1, self.last)
         for n in range(i + 1, self.last + 1):
             if self.plain[n].startswith("-"):
                 self.credential_option(n, _LOOSE_OPTIONS)
 
     def alias_rule(self, k: int) -> None:
         operands = [i for i in range(k + 1, self.last + 1) if not self.words[i].startswith("-")]
-        if len(operands) == 2 and self.plain[operands[0]] != "pw" and is_sensitive_shell_name(self.plain[operands[0]]):
-            self.redact(operands[1], operands[1])
+        if len(operands) == 2 and self.plain[operands[0]] != "pw":
+            self.redact_named(operands[0], operands[1], operands[1])
 
     def abbr_rule(self, k: int) -> None:
         i = k + 1
         while i <= self.last and self.plain[i].startswith("-"):
             i += 2 if self.plain[i] in _ABBR_TAKES_VALUE else 1
-        if i <= self.last and is_sensitive_shell_name(self.plain[i]):
-            self.redact(i + 1, self.last)
+        self.redact_named(i, i + 1, self.last)
 
     def read_rule(self, k: int) -> None:
         names: list[str] = []
@@ -626,18 +662,22 @@ class _CommandRedactor:
             elif _READ_TAKES_VALUE.fullmatch(word):
                 i += 1
             i += 1
-        if not any(is_sensitive_shell_name(n) for n in names):
+        hinted = [name for name in names if shell_name_hint(name)]
+        if not hinted:
             return
-        self.redact(i + 1, i + 1)  # `read token < (echo SECRET | psub)`
+        if i < self.last and any(holds_secret(name, self.words[i + 1]) for name in hinted):
+            self.redact(i + 1, i + 1)  # `read token < (echo SECRET | psub)`
         first = self.index
         while first > 0 and self.level[first - 1].op == "|" and not self.level[first - 1].taken:
             first -= 1
             self.level[first].taken = True  # not walked again by an earlier read in the same pipeline
-            self.out.append((self.level[first].words[0][0], self.level[first].words[-1][1]))
+            start, end = self.level[first].words[0][0], self.level[first].words[-1][1]
+            if any(holds_secret(name, self.text[start:end]) for name in hinted):
+                self.out.append((start, end))
 
     def for_rule(self, k: int) -> None:
-        if self.plain[k + 2 : k + 3] == ["in"] and is_sensitive_shell_name(self.plain[k + 1]):
-            self.redact(k + 3, self.last)
+        if self.plain[k + 2 : k + 3] == ["in"]:
+            self.redact_named(k + 1, k + 3, self.last)
 
     def tool_rules(self) -> None:
         """Rules for tools that may follow a wrapper (`sudo -E`, `env -i`, `xargs`), so any word can be the tool."""
@@ -645,10 +685,8 @@ class _CommandRedactor:
         if self.prose and self.plain[0].startswith("-"):
             tools[""] = _LOOSE_OPTIONS
         names: set[str] = set()
-        settings: set[str] = set()
         for i, word in enumerate(self.plain):
             name = posixpath.basename(word)
-            names.add(name)
             tool = "mysql" if name.startswith("mysql") else name
             if tool in _CREDENTIAL_TOOLS:
                 tools[tool] = _CREDENTIAL_TOOLS[tool]
@@ -657,9 +695,12 @@ class _CommandRedactor:
             elif word.startswith("-"):
                 for candidate in tools.values():
                     self.credential_option(i, candidate)
-            if tool in _SETTERS and tool not in settings:
-                settings.add(tool)
-                self.setter_rule(i, _SETTERS[tool])
+            if name not in names:
+                if name in _SETTERS:
+                    self.setter_rule(i, _SETTERS[name])
+                for verbs, position in _POSITIONAL.get(name, ()):
+                    self.positional_rule(i, verbs, position)
+            names.add(name)
         if "htpasswd" in names:
             self.htpasswd_rule()
 
@@ -669,7 +710,7 @@ class _CommandRedactor:
         flags = ""
         operands: list[int] = []
         for n in rest:
-            if _HTPASSWD_FLAGS.fullmatch(self.plain[n]):
+            if self.plain[n].startswith("-"):
                 flags += self.plain[n]
                 if self.plain[n][-1] in "Cr":  # cost and rounds
                     next(rest, None)
@@ -679,14 +720,24 @@ class _CommandRedactor:
             if "b" in flags:
                 self.redact(n, n)
 
+    def operands_after(self, i: int, verbs: tuple[set[str], ...]) -> list[int]:
+        """Indexes of the words after *verbs*, which select an action of the tool at *i*, without the options."""
+        rest = iter(range(i + 1, self.last + 1))
+        selected = all(any(self.plain[n] in verb for n in rest) for verb in verbs)
+        return [n for n in rest if not self.words[n].startswith("-")] if selected else []
+
     def setter_rule(self, i: int, verbs: tuple[set[str], ...]) -> None:
         """`git config NAME VALUE`, `aws configure set NAME VALUE` and the like, with options anywhere."""
-        rest = iter(range(i + 1, self.last + 1))
-        if all(any(self.plain[n] in verb for n in rest) for verb in verbs):
-            for n in rest:
-                if not self.words[n].startswith("-") and is_sensitive_shell_name(self.plain[n]):
-                    self.redact(n + 1, self.last)
-                    return
+        for n in self.operands_after(i, verbs):
+            if shell_name_hint(self.plain[n]):
+                self.redact_named(n, n + 1, self.last)
+                return
+
+    def positional_rule(self, i: int, verbs: tuple[set[str], ...], position: int) -> None:
+        """`vault login SECRET`, but not `vault login -method=userpass username=me`."""
+        for n in self.operands_after(i, verbs)[position : position + 1]:
+            if not _NAMED_VALUE.match(self.plain[n]):
+                self.redact(n, n)
 
     def credential_option(self, i: int, tool: _Tool) -> None:
         """Redact the credential that option word *i* carries, attached or as the next word."""
@@ -716,12 +767,22 @@ def _value_spans(text: str, pos: int, limit: int, separator: str, *, prose: bool
     return None if _exempt(text[pos:limit], quoted=prose) else (pos, limit), limit
 
 
-def _text_spans(text: str, start: int, end: int, command: Command | None = None) -> list[Span]:
+def _is_working_directory(text: str, key: re.Match[str], start: int, *, assigns: bool) -> bool:
+    """Whether the name `pwd` is the directory rather than a password, as in `Server=x;PWD=secret`."""
+    if key["s"] == ":" or (assigns and key.start("n") == start):
+        return True
+    return key["n"].isupper() and text[key.start() - 1 : key.start()] not in {";", "?", "&"}
+
+
+def _text_spans(
+    text: str, start: int, end: int, command: Command | None = None, *, assigns: bool = False
+) -> list[Span]:
     """Values of sensitive `name: value` / `name=value` text, each taken to the end of what encloses it.
 
     Within a word of *command* that is the end of the word; names inside its quotes are read when that
     quoted text is, except for a value that continues after the closing quote. Without a *command* the
-    text is prose: the enclosing quotes are those that open and close like words.
+    text is prose: the enclosing quotes are those that open and close like words. *assigns* marks a word
+    that sets a variable or alias.
     """
     found: list[Span] = []
     quotes: list[Span] | None = None if command is None else command.quotes
@@ -729,8 +790,15 @@ def _text_spans(text: str, start: int, end: int, command: Command | None = None)
     while key := _TEXT_KEY.search(text, pos, end):
         pos = key.end()
         name, separator, limit = key["n"], key["s"], end
-        not_a_key = separator == ":" and (name.lower() in _PROSE_NAMES or text[key.start() - 1 : key.start()] == "/")
-        if not_a_key or not is_sensitive_shell_name(name):
+        if separator == ":" and text[key.start() - 1 : key.start()] == "/":
+            continue
+        if name.lower() == "pwd":
+            hint = None if _is_working_directory(text, key, start, assigns=assigns) else "strong"
+        elif name.lower() in _COOKIE_HEADERS and separator == ":":
+            hint = "strong"
+        else:
+            hint = shell_name_hint(name)
+        if hint is None or (hint == "weak" and not _TOKEN_VALUE.match(text, pos, limit)):
             continue
         if command and _enclosing(command.subs, key.start()):
             continue
@@ -772,10 +840,11 @@ class _Collector:
         commands, comments = tokenize(text, 0, len(text), prose=prose)
         spans = _text_spans(text, 0, len(text)) if prose else []
         for index, command in enumerate(commands):
-            spans += _CommandRedactor(text, commands, index, prose=prose).run()
+            redactor = _CommandRedactor(text, commands, index, prose=prose)
+            spans += redactor.run()
             if not prose:
-                for a, b in command.words:
-                    spans += _text_spans(text, a, b, command)
+                for i, (a, b) in enumerate(command.words):
+                    spans += _text_spans(text, a, b, command, assigns=redactor.assigns(i))
             for a, b in command.subs:
                 self.walk(text[a:b], base + a, depth + 1, prose=prose)
             for a, b in command.quotes:

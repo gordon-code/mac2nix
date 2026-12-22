@@ -771,6 +771,45 @@ class TestFishFunctionBodies:
         assert isinstance(result, ShellConfig)
         assert result.function_bodies == {"plain": "function plain\nend\n"}
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can list every directory")
+    def test_a_functions_directory_that_cannot_be_listed_is_reported(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        functions = tmp_path / ".config" / "fish" / "functions"
+        functions.mkdir(parents=True)
+        (functions / "f.fish").write_text("function f; end\n")
+        functions.chmod(0)
+        try:
+            with (
+                _patch_shell("/opt/homebrew/bin/fish"),
+                patch("mac2nix.scanners.shell.Path.home", return_value=tmp_path),
+            ):
+                result = ShellScanner().scan()
+        finally:
+            functions.chmod(0o700)
+
+        assert isinstance(result, ShellConfig)
+        assert result.functions_unreadable
+        assert any("Failed to list fish functions" in record.getMessage() for record in caplog.records)
+
+    def test_a_byte_order_mark_is_dropped_from_the_config_and_from_function_files(self, tmp_path: Path) -> None:
+        config = f"\ufeffset -gx API_TOKEN {_SECRET}\nset -gx B 2\n"
+        function = f"\ufeffset -gx API_TOKEN {_SECRET}\nfunction f; end\n"
+
+        result = _scan_fish(tmp_path, config, {"f": function})
+
+        assert result.config_source == "set -gx API_TOKEN ***REDACTED***\nset -gx B 2\n"
+        assert result.function_bodies == {"f": "set -gx API_TOKEN ***REDACTED***\nfunction f; end\n"}
+        assert result.env_vars == {"B": "2"}
+
+    def test_exports_named_by_everyday_words_are_kept_unless_the_value_looks_like_a_token(self, tmp_path: Path) -> None:
+        opaque = "A1b2C3d4" + "E5f6G7h8I9"
+        config = f"set -gx XDG_SESSION_TYPE x11\nset -gx MY_SESSION {opaque}\nset -gx MY_PAT x\n"
+
+        result = _scan_fish(tmp_path, config)
+
+        assert result.env_vars == {"XDG_SESSION_TYPE": "x11"}
+
     def test_invalid_utf8_does_not_stop_the_scan(self, tmp_path: Path) -> None:
         result = _scan_fish(
             tmp_path,
@@ -804,6 +843,17 @@ class TestFishFunctionBodies:
 
         assert _SECRET not in result.model_dump_json()
         assert _SECRET not in caplog.text
+
+
+def test_invalid_utf8_in_fish_plugins_does_not_stop_the_scan(tmp_path: Path) -> None:
+    fish_dir = tmp_path / ".config" / "fish"
+    fish_dir.mkdir(parents=True)
+    (fish_dir / "fish_plugins").write_bytes(b"jorgebucaran/fisher\n# caf\xe9\n")
+    with _patch_shell("/opt/homebrew/bin/fish"), patch("mac2nix.scanners.shell.Path.home", return_value=tmp_path):
+        result = ShellScanner().scan()
+
+    assert isinstance(result, ShellConfig)
+    assert result.frameworks[0].plugins == ["jorgebucaran/fisher", "# caf\ufffd"]
 
 
 def test_credentials_in_fish_plugins_urls_are_redacted(tmp_path: Path) -> None:
@@ -875,6 +925,28 @@ class TestFishConfigSource:
         assert result.sourced_files == [extra.resolve()]
         assert result.config_source == f"source {extra}\n"
         assert "FROM_EXTRA" not in (result.config_source or "")
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "kept"),
+    [
+        ("MY_KEYBOARD", "us", False),
+        ("SSH_AUTH_SOCK", "/x", False),
+        ("API_TOKEN", "x", False),
+        ("DB_PASS", "x", False),
+        ("XDG_SESSION_TYPE", "x11", True),
+        ("MY_SESSION", "A1b2C3d4" + "E5f6G7h8I9", False),
+        ("EDITOR", "vim", True),
+    ],
+)
+def test_zsh_exports_that_may_hold_a_secret_are_left_out(tmp_path: Path, name: str, value: str, kept: bool) -> None:
+    (tmp_path / ".zshrc").write_text(f"export {name}={value}\n")
+
+    with _patch_shell("/bin/zsh"), patch("mac2nix.scanners.shell.Path.home", return_value=tmp_path):
+        result = ShellScanner().scan()
+
+    assert isinstance(result, ShellConfig)
+    assert (name in result.env_vars) is kept
 
 
 class TestNonFishFunctionBodies:

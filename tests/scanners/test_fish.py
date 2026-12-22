@@ -21,7 +21,7 @@ from mac2nix.scanners._fish import (
     source_pipelines,
     tokenize,
 )
-from mac2nix.scanners._utils import REDACTED, SENSITIVE_VALUE_PREFIX_RE, is_sensitive_shell_name
+from mac2nix.scanners._utils import REDACTED, SENSITIVE_VALUE_PREFIX_RE, holds_secret
 
 # Fake credential body, split so no source line is shaped like a real secret.
 _SECRET = "hunter" + "2zz"
@@ -405,6 +405,28 @@ _LEAKS = [
     "abbr -a --position anywhere mytoken @@",
     "npm config set //npm.corp/:_authToken @@",
     "npm config set //npm.corp/:_authToken=@@",
+    "vault login @@",
+    "vault login -no-print @@",
+    "ngrok authtoken @@",
+    "ngrok config add-authtoken @@",
+    "networksetup -setairportnetwork en0 'My Wifi' @@",
+    "sudo networksetup -setairportnetwork en0 Wifi '@@'",
+    'set -gx ODBC "Server=db;Uid=sa;Pwd=@@;"',
+    'set -gx ODBC "Server=db;UID=sa;PWD=@@;"',
+    'set -gx PG "host=db user=sa pwd=@@"',
+    "curl 'https://x/api?user=a&pwd=@@'",
+    "curl -d pwd=@@ x",
+    "set -g db_pwd @@",
+    "set -gx GHPAT @@",
+    "set -gx MY_PAT @@",
+    "set -gx MY_PAT[1] @@",
+    "alias [API_TOKEN @@",
+    "set -l session_token @@",
+    "set -gx API_TOKEN (echo @@ | base64)",
+    "set -gx API_TOKEN (cat x | string replace y @@)",
+    "set -gx API_TOKEN (cat x; or echo @@)",
+    "set -gx API_TOKEN (sudo echo @@)",
+    "set -gx API_TOKEN (string trim @@ < x)",
     "setenv API_TOKEN @@",
     "if true; setenv API_TOKEN '@@'; end",
     "# password: (@@)",
@@ -580,6 +602,41 @@ _SURVIVORS = [
     "set -gx PASSTHROUGH 1",
     "set -gx PASSIVE_MODE on",
     "sudo -u bob ls",
+    "set -l session $argv[1]",
+    "set session main",
+    "set -l session (tmux display-message -p '#S')",
+    "set -l session (basename $PWD | tr . _)",
+    "set -l pat '*.log'",
+    'set -l pat "*$argv[1]*"',
+    "set -gx XDG_SESSION_TYPE x11",
+    "set -gx SESSION_FILE ~/state/session-2024-01-01-a.json",
+    "for session in work home; echo $session; end",
+    "echo main | read -l session",
+    "echo 'private: yes'",
+    "tmux new --session main",
+    "set -g fish_prompt_pwd_dir_length 3",
+    "set -g fish_prompt_pwd_full_dirs 2",
+    "set -g tide_pwd_icon_home X",
+    "PWD=/tmp cmd",
+    "env PWD=/tmp cmd",
+    "alias pwd='pwd -P'",
+    'echo "pwd=$PWD"',
+    "echo 'pwd: show the directory'",
+    "vault login",
+    "vault login $VAULT",
+    "vault login -method=userpass username=me",
+    "ngrok http 80",
+    "networksetup -setairportpower en0 off",
+    "networksetup -setairportnetwork en0 Wifi",
+    "set -gx API_TOKEN (pass show github/token | head -n1)",
+    'set -gx API_TOKEN (op read "op://Private/x/y" | string trim)',
+    "set -gx API_TOKEN (security find-generic-password -s x -w 2>/dev/null | tr -d '\\n')",
+    'set -gx API_TOKEN "$(pass show x | head -n1)"',
+    "set -gx API_TOKEN (string trim < ~/.token)",
+    "set -gx API_TOKEN (string trim <~/.token)",
+    "set -gx API_TOKEN (base64 -d < ~/.token | string trim)",
+    "set -gx API_TOKEN (grep ^x= ~/.env | cut -d= -f2)",
+    """string match -rq '^(?<proto>https?)://(?:(?<user>[^:@]+)(?::(?<pass>[^@]+))?@)?(?<host>[^/:]+)' -- $argv[1]""",
     "docker run -p 80:80 i",
     "docker run -p 80:80 -u 1000:1000 i",
     "podman run -p 80:80 i",
@@ -722,6 +779,55 @@ def test_a_group_that_never_closes_does_not_hide_one_that_does() -> None:
     ]
 
 
+# 16 characters or more with a digit, built from pieces.
+_OPAQUE = "A1b2C3d4" + "E5f6G7h8I9"
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "set -gx MY_SESSION @@",
+        "set -gx MY_COOKIE '@@'",
+        "set -l private x @@",
+        "MY_SESSION=@@ cmd",
+        "cmd --session @@",
+        "cmd --session=@@",
+        "curl 'https://h/?session=@@&a=b'",
+        "echo 'session: @@'",
+        "for session in @@; end",
+        "echo @@ | read -l session",
+        "set -l session (echo @@)",
+        "setenv MY_SESSION @@",
+        "abbr -a session @@",
+    ],
+)
+def test_words_with_an_everyday_meaning_need_a_value_that_looks_like_a_token(template: str) -> None:
+    ordinary = template.replace("@@", "main")
+
+    assert _OPAQUE not in redact_fish_source(template.replace("@@", _OPAQUE))
+    if "(echo" not in template:
+        assert redact_fish_source(ordinary) == ordinary
+
+
+@pytest.mark.parametrize("name", ["MY_SESSION", "X_PRIVATE", "X_COOKIE", "XDG_SESSION_TYPE", "pat", "sessions"])
+def test_names_with_an_everyday_meaning_depend_on_the_value(name: str) -> None:
+    assert holds_secret(name, _OPAQUE)
+    assert holds_secret(name, f'"{_OPAQUE}"')
+    for value in (
+        "x11",
+        "main",
+        "a-long-value-without-digits",
+        f"/tmp/{_OPAQUE}/x",
+        f"${_OPAQUE}",
+        "a b c 1 2 3 4 5 6",
+    ):
+        assert not holds_secret(name, value)
+
+
+def test_a_byte_order_mark_does_not_hide_the_first_command() -> None:
+    assert redact_fish_source(f"\ufeffset -gx API_TOKEN {_SECRET}\n") == f"set -gx API_TOKEN {REDACTED}\n"
+
+
 def test_redaction_normalises_line_endings() -> None:
     redacted = redact_fish_source("echo a\r\necho b\rset -gx API_TOKEN x\n")
 
@@ -781,6 +887,12 @@ def fill(unit: str, before: str = "", after: str = "") -> str:
         pytest.param('echo "$(echo ' * 20 + "x" + ')"' * 20, id="closed-nested-substitutions"),
         pytest.param(fill("echo {a,b\n"), id="open-braces"),
         pytest.param(fill("{a}{"), id="open-and-closed-braces"),
+        pytest.param(fill("session="), id="weak-assignments"),
+        pytest.param(fill("session=abc "), id="weak-assignments-on-one-line"),
+        pytest.param(fill("a", "set session "), id="one-long-weak-value"),
+        pytest.param(fill("vault login a "), id="positional-in-one-command"),
+        pytest.param(fill("git config "), id="setters-without-a-name"),
+        pytest.param(fill("echo a | read session | "), id="weak-read-pipelines"),
         pytest.param(fill("echo {a,b ", "# "), id="open-braces-in-a-comment"),
     ],
 )
@@ -845,11 +957,14 @@ def test_redacted_function_bodies_still_parse(source: str, tmp_path: Path) -> No
         "DB_PW",
         "DB_PWD",
         "MYSQL_PWD",
-        "X_PRIVATE",
-        "X_COOKIE",
-        "X_SESSION",
-        "XDG_SESSION_TYPE",
+        "SESSION_TOKEN",
+        "session_key",
+        "PRIVATE_KEY",
         "GITHUB_PAT",
+        "MY_PAT",
+        "GHPAT",
+        "dbPwd",
+        "PGPWD",
         "PW",
         "PASS",
         "PASSCODE",
@@ -863,7 +978,7 @@ def test_redacted_function_bodies_still_parse(source: str, tmp_path: Path) -> No
     ],
 )
 def test_names_that_suggest_a_secret_are_sensitive(name: str) -> None:
-    assert is_sensitive_shell_name(name)
+    assert holds_secret(name, "x")
 
 
 @pytest.mark.parametrize(
@@ -888,6 +1003,10 @@ def test_names_that_suggest_a_secret_are_sensitive(name: str) -> None:
         "KEYTIMEOUT",
         "SSH_AUTH_SOCK",
         "OLD_PWD",
+        "fish_prompt_pwd_dir_length",
+        "fish_prompt_pwd_full_dirs",
+        "tide_pwd_icon_home",
+        "compatible",
         "fish_key_bindings",
         "fish_color_keyword",
         "FZF_TMUX_KEY",
@@ -902,4 +1021,4 @@ def test_names_that_suggest_a_secret_are_sensitive(name: str) -> None:
     ],
 )
 def test_ordinary_names_are_not_sensitive(name: str) -> None:
-    assert not is_sensitive_shell_name(name)
+    assert not holds_secret(name, _OPAQUE)

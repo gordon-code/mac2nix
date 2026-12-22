@@ -408,6 +408,19 @@ class TestNotCaptured:
         assert scanned.config_source is None
         assert "# not ported: [not captured] config.fish: unreadable or too large" in result.rendered
 
+    def test_a_functions_directory_that_could_not_be_listed_is_reported(self) -> None:
+        rendered = generate_shell(_fish_config(functions_unreadable=True)).rendered
+
+        assert "# not ported: [not captured] the functions directory: unreadable when it was scanned" in rendered
+
+    @_requires_fish
+    def test_a_config_with_a_byte_order_mark_runs_from_its_first_line(self, tmp_path: Path) -> None:
+        result, _scanned = _generated(tmp_path / "scan", "\ufeffset -gx A 1\necho A=$A\n")
+
+        run = _run_fish(_HEADER + _carried(result.rendered), tmp_path)
+
+        assert (run.stdout, run.stderr) == ("A=1\n", "")
+
     def test_no_config_fish_is_not_reported(self, tmp_path: Path) -> None:
         result, _scanned = _generated(tmp_path, None, {"f": "function f\nend\n"})
 
