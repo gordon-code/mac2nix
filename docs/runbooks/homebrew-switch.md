@@ -166,6 +166,28 @@ For each package the check listed, either keep it in Homebrew or uninstall it.
   confirms (Intel), means Homebrew provides it. Keep that formula, or install the tool another way
   first.
 
+  Configuration that names a Homebrew path stops working when its formula goes. Look for such paths:
+
+  ```sh
+  grep -rnsE '/(opt/homebrew|usr/local)/(s?bin|opt|Cellar)/' hosts/darwin/<host>/shell.nix ~/.gitconfig ~/.config/git ~/Library/LaunchAgents
+  ```
+
+  Where a line names a formula you are about to uninstall, use the bare command name, or a path that
+  will exist after the switch. Fix `shell.nix` at its source (`~/.config/fish`), then scan and generate
+  again: `generate` rewrites it. Gate 3 of the shell guide cannot show this, because the Homebrew copy
+  is still there. Editor settings and scripts can hold such paths too.
+
+  A moved runtime does not bring what was installed into it. Before you uninstall:
+
+  - Python: virtual environments made from Homebrew's Python break. Recreate them after the switch.
+  - Global npm packages, pip packages and PHP extensions stay behind. List them first (for example
+    `npm ls -g`).
+  - PostgreSQL and PHP: `brew services` cannot run the nixpkgs copy. Database files under
+    `var/` in the Homebrew directory are not moved.
+
+  If that matters to you, keep the formula in Homebrew as described above. The nixpkgs copy is then an
+  extra one.
+
   If a formula has a running service, stop it first: `brew services stop <name>`. Then uninstall all
   the listed formulae in one command; it also removes dependencies that nothing else needs. The dry run
   shows what would go:
@@ -249,6 +271,13 @@ they fail it skips its `/etc` and keyboard steps.
   before it looks at `Library/Taps`. Do not move `Library/Taps` back. Fix the cause (for example, a
   `Library/Taps` that is still in the way) and switch again. Move it back only if the switch stopped
   before that line.
+- **It failed after `Homebrew bundle...`.** One formula, cask or App Store app that cannot be installed
+  stops the whole switch: home-manager has not run, so `home.packages` and the fish configuration are
+  missing, and `/run/current-system` is not updated. The usual cause is a package Homebrew has disabled
+  (`brew info <name>` says so) or an app your Apple account does not own. Delete its line from
+  `hosts/darwin/<host>/homebrew-packages.nix`, or from `configuration.nix` if you added it there, and
+  switch again. The next `generate` brings the line back while the scanned Mac still has the package:
+  uninstall it there, or delete the line again.
 - **It listed `/etc` files.** Rename them as in step 4 and switch again.
 - **Going back.** Gate 4 of [shell-verification.md](shell-verification.md) removes nix-darwin or rolls
   back, but neither restores the old Homebrew program or the formulae you uninstalled. Untested: install
