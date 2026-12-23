@@ -469,11 +469,11 @@ def _echo_homebrew(result: GenerateResult, output_dir: Path, hostname: str, *, z
     scanned = [e for e in manifest if e["kind"] == "formula" and not e["moved_earlier"]]
     moved = sum(e["migrated"] for e in scanned)
     stay = sum(e["carried"] and not e["migrated"] for e in scanned)
-    earlier = sum(e["moved_earlier"] and e["migrated"] for e in manifest)
+    earlier = [e["name"] for e in manifest if e["moved_earlier"] and e["migrated"]]
     # Nothing is installed for a formula that no longer qualifies, so it is not left out.
     dropped = [e for e in manifest if e["moved_earlier"] and not e["migrated"]]
     left_out = sum(not e["carried"] and not e["moved_earlier"] for e in manifest)
-    from_earlier = f" ({earlier} more carried over from an earlier run)" if earlier else ""
+    from_earlier = f" ({len(earlier)} more carried over from an earlier run)" if earlier else ""
     click.echo(
         f"Homebrew: {moved} of {len(scanned)} formulae move to nixpkgs{from_earlier}, {stay} stay in Homebrew; "
         f"{left_out} item(s) are left out. Report: {result.homebrew_report}"
@@ -488,7 +488,7 @@ def _echo_homebrew(result: GenerateResult, output_dir: Path, hostname: str, *, z
         click.echo(_switch_stops_line(moved, left_out))
     if earlier:
         click.echo(
-            "To stop installing a formula carried over from an earlier run, "
+            f"Carried over from an earlier run: {', '.join(earlier)}. To stop installing one, "
             f"delete its name from {MIGRATED_META_KEY} in {meta_path}."
         )
     for tap, old_ref in sorted(result.homebrew_lost_taps.items()):

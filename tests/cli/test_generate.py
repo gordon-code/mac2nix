@@ -842,6 +842,7 @@ class TestGenerateHomebrewMovedEarlier:
 
         assert "0 of 1 formulae move to nixpkgs (1 more carried over from an earlier run)" in result.output
         assert "nothing to uninstall" in _stop_line(result.output)
+        assert "Carried over from an earlier run: ripgrep. To stop installing one, " in result.output
         assert f"delete its name from homebrew_migrated in {host_dir / '.mac2nix-meta.json'}" in result.output
         assert "No longer installed" not in result.output
         # "kept" is for what stays in Homebrew.
