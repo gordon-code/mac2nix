@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel
 
@@ -62,11 +63,13 @@ class BrewFormula(BaseModel):
     name: str
     version: str | None = None
     pinned: bool = False
+    link: bool | None = None  # None: the dump had no link option
 
 
 class BrewCask(BaseModel):
     name: str
     version: str | None = None
+    has_checksum: bool | None = None  # False: the cask declares no_check; None: unknown
 
 
 class MasApp(BaseModel):
@@ -84,8 +87,15 @@ class BrewService(BaseModel):
 
 class HomebrewState(BaseModel):
     taps: list[str] = []
+    # Remote per normalized tap name. No key: the default remote. A URL that passed
+    # is_safe_tap_url. "": the tap directory exists and has no git remote (a local
+    # tap, or one nix-homebrew placed). None: a remote that was refused, or the
+    # check could not run.
+    tap_urls: dict[str, str | None] = {}
     formulae: list[BrewFormula] = []
     casks: list[BrewCask] = []
     mas_apps: list[MasApp] = []
     services: list[BrewService] = []
     prefix: str | None = None
+    # The parts of the scan that could not be read. A scan file without it counts as complete.
+    unreadable: list[Literal["services", "pins"]] = []
