@@ -6,6 +6,10 @@ start `bash` first. Run them in the flake directory you passed to `generate`. Re
 with the hostname you registered. Nothing before gate 5 changes the system, and only gate 7 changes
 your login shell.
 
+If Homebrew is installed on this Mac, gate 5 is part of [homebrew-switch.md](homebrew-switch.md), which
+lists the steps before the switch. If `generate` skipped that domain because `flake.nix` has no
+`MAC2NIX:TAPS` markers, see "Updating a flake from an older mac2nix" there first.
+
 ## What `shell.nix` does
 
 - It ports your fish configuration **as fish**. There is no zsh translation.
@@ -143,6 +147,9 @@ failure.
 On failure: output names the file and line. Fix it as in gate 1 and rebuild. If the build fails while
 fetching something from the network, rerun it.
 
+If the build fails on a `tap_...` input, a Homebrew tap that `generate` pinned cannot be fetched: see
+step 1 of [homebrew-switch.md](homebrew-switch.md).
+
 ## 3. Source the built file in a scratch shell
 
 This runs your `config.fish` for real, with an empty home directory. Commands with absolute paths still act
@@ -192,7 +199,7 @@ is missing, your config left early with `exit` or `return`.
 - `PATH` starts from nix-darwin's list. Other entries in `/etc/paths.d` are not loaded.
 - `command not found` or `Unknown command` means a tool your config uses (`starship`, `zoxide`, `direnv`)
   is not installed on this Mac. Add it to the flake or remove the line. Do not install it with `brew` by
-  hand: the switch removes Homebrew packages the flake does not list (gate 5).
+  hand: a Homebrew package the flake does not list stops the switch ([homebrew-switch.md](homebrew-switch.md)).
 - `Error encountered while sourcing file` means `config.fish` sources a file that is not carried over. Copy
   the file to the same place under `~/mac2nix-verify/home` to test with it, and plan to put it in the real
   place too (gate 5), or remove the line.
@@ -212,7 +219,9 @@ Keep two terminal windows open that do not depend on this configuration:
 
 Both start without reading any config. To undo a switch:
 
-- After the **first** switch there is no earlier generation to roll back to. Remove nix-darwin:
+- After the **first** switch there is no earlier generation to roll back to. Remove nix-darwin (this
+  does not restore the Homebrew program the first switch replaced, nor formulae you uninstalled before
+  it; see "If the switch stops" in [homebrew-switch.md](homebrew-switch.md)):
 
   ```sh
   sudo nix --extra-experimental-features "nix-command flakes" run nix-darwin#darwin-uninstaller
@@ -220,36 +229,18 @@ Both start without reading any config. To undo a switch:
 
   If that cannot be fetched, use the installed copy: `sudo /run/current-system/sw/bin/darwin-uninstaller`.
   If fish is your login shell by then, run `chsh -s /bin/zsh` first: its path disappears.
-- After any **later** switch: `sudo /run/current-system/sw/bin/darwin-rebuild --rollback`.
+- After any **later** switch: `sudo /run/current-system/sw/bin/darwin-rebuild --rollback`. A rollback
+  activates the older generation, including its Homebrew step. Do not roll back to a generation built
+  with `cleanup = "zap"`: it uninstalls every Homebrew package that generation does not list.
 
 Then move `~/.config/fish` back if you moved it aside in gate 5.
 
 ## 5. Switch (you run this)
 
-**The switch uninstalls every Homebrew formula and cask the flake does not list**, along with the
-casks' data: the scaffold sets `homebrew.onActivation.cleanup = "zap"` in `modules/darwin/homebrew.nix`,
-and `generate` does not write Homebrew packages. Undoing the switch does not bring them back. Compare
-what is installed with what the flake lists:
-
-```sh
-brew leaves; brew list --cask
-nix eval --raw .#darwinConfigurations.<host>.config.homebrew.brewfile
-```
-
-Then either add what you want to keep to `homebrew.brews` and `homebrew.casks` in the flake, or set
-`cleanup = "none";` in that file. Rebuild (gate 2) after changing it.
-
-nix-homebrew also stops the switch with `An existing .../Library/Taps is in the way` when Homebrew
-already has taps on this Mac:
-
-```sh
-ls /opt/homebrew/Library/Taps            # Apple Silicon
-ls /usr/local/Homebrew/Library/Taps      # Intel
-```
-
-If one of them lists anything, add every tap you need besides `homebrew/core` and `homebrew/cask` to
-`nix-homebrew.taps` in the flake (as `lib/helpers.nix` does for those two), then move that `Taps`
-directory aside right before switching.
+If Homebrew is installed on this Mac, do all of [homebrew-switch.md](homebrew-switch.md) first, even if
+you did not generate the `homebrew` domain: its last step is this switch. Never switch while
+`modules/darwin/homebrew.nix` says `cleanup = "zap"`: that switch uninstalls every Homebrew package the
+flake does not list. Without Homebrew, only what follows applies.
 
 If this Mac already has a `~/.config/fish`, move it aside right before switching:
 
@@ -274,7 +265,8 @@ nix-darwin refuses to overwrite an `/etc` file whose content it does not recogni
 `/etc/shells` if you edited it). It prints `Unexpected files in /etc, aborting activation` and
 lists the files. Read each one, and if nothing in it matters, rename it as the message
 instructs (`sudo mv /etc/shells /etc/shells.before-nix-darwin`), then run the switch again.
-On other failures, go back as described in gate 4.
+On other failures, go back as described in gate 4. A switch that stops has already made the new
+generation the current one: see "If the switch stops" in [homebrew-switch.md](homebrew-switch.md).
 
 ## 6. Try the new fish without making it your login shell
 
