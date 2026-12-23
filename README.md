@@ -74,7 +74,9 @@ version than the one Homebrew gave you, for example `node` or `openjdk`; the
 `note` field in the report says so. Everything else stays in
 `homebrew-packages.nix`: the other formulae, your casks and your App Store apps.
 A cask whose scan showed no checksum gets a comment saying so, and is exempted
-from the scaffold's `require_sha` rule. A formula is not moved when a service
+from the scaffold's `require_sha` rule. If the scan could not tell, the comment
+says that, and the cask is not exempted: without a checksum, a new install
+fails. A formula is not moved when a service
 of it is registered, when a cask has the same name, when it is pinned, when its
 mapping is only a guess, when it needs an unfree licence or is a different
 program under the same name, or when you have more than one version of the same
