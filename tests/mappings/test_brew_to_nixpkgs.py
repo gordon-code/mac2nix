@@ -1,8 +1,13 @@
 """Tests for brew_to_nixpkgs mapping."""
 
+import pytest
+
 from mac2nix.mappings.brew_to_nixpkgs import (
     BREW_TO_NIXPKGS,
+    NIXPKGS_VERSIONED_ATTRS,
+    REVIEWED_SAME_NAME,
     VERSION_MANAGER_FORMULAE,
+    MappingConfidence,
     NixpkgsEquivalent,
     get_nixpkgs_equivalent,
     is_unnecessary_in_nix,
@@ -65,7 +70,9 @@ class TestRuleOrdering:
 
 class TestStaticNameMismatches:
     def test_node(self) -> None:
-        assert get_nixpkgs_equivalent("node") == NixpkgsEquivalent("nodejs")
+        assert get_nixpkgs_equivalent("node") == NixpkgsEquivalent(
+            "nodejs", note="nixpkgs' default nodejs can be an older major version than Homebrew's node"
+        )
 
     def test_kubernetes_cli(self) -> None:
         assert get_nixpkgs_equivalent("kubernetes-cli") == NixpkgsEquivalent("kubectl")
@@ -81,10 +88,19 @@ class TestStaticNameMismatches:
         assert result.attr_name == "yq-go"
 
     def test_ca_certificates(self) -> None:
-        assert get_nixpkgs_equivalent("ca-certificates") == NixpkgsEquivalent("cacert")
+        assert get_nixpkgs_equivalent("ca-certificates") == NixpkgsEquivalent(
+            "cacert",
+            note="brew's bundle also includes certificates trusted in the macOS keychain; pkgs.cacert does not",
+        )
 
     def test_jpeg_xl(self) -> None:
-        assert get_nixpkgs_equivalent("jpeg-xl") == NixpkgsEquivalent("libjxl")
+        assert get_nixpkgs_equivalent("jpeg-xl") == NixpkgsEquivalent(
+            "libjxl",
+            note=(
+                "pkgs.libjxl installs only cjxl, djxl, jxlinfo and jxltran, with no library; "
+                "brew's formula has the library and more tools"
+            ),
+        )
 
     def test_rust(self) -> None:
         result = get_nixpkgs_equivalent("rust")
@@ -186,3 +202,124 @@ class TestBrewToNixpkgsTableIntegrity:
             "xcodegen",
             "xcresultparser",
         }
+
+    def test_usable_entries_are_exactly_the_reviewed_set(self) -> None:
+        """A new unblocked entry needs a deliberate change to this set."""
+        usable = {name for name, value in BREW_TO_NIXPKGS.items() if value is not None and value.blocked is None}
+        assert usable == {
+            "node",
+            "kubernetes-cli",
+            "docker",
+            "openjdk",
+            "awscli",
+            "helm",
+            "yq",
+            "fluxcd/tap/flux",
+        }
+
+    @pytest.mark.parametrize(
+        ("formula", "reason"),
+        [
+            ("ca-certificates", "not_equivalent"),
+            ("jpeg-xl", "not_equivalent"),
+            ("composer", "not_equivalent"),
+            ("rust", "not_equivalent"),
+            ("llvm", "not_equivalent"),
+            ("telnet", "not_equivalent"),
+            ("terraform", "unfree"),
+        ],
+    )
+    def test_blocked_reason(self, formula: str, reason: str) -> None:
+        result = get_nixpkgs_equivalent(formula)
+        assert result is not None
+        assert result.blocked == reason
+
+    def test_reviewed_list_is_disjoint_from_other_tables(self) -> None:
+        assert not REVIEWED_SAME_NAME & set(BREW_TO_NIXPKGS)
+        assert not REVIEWED_SAME_NAME & VERSION_MANAGER_FORMULAE
+
+
+class TestTaps:
+    def test_override_keyed_by_full_tap_name_is_usable(self) -> None:
+        result = get_nixpkgs_equivalent("fluxcd/tap/flux")
+        assert result is not None
+        assert result.attr_name == "fluxcd"
+        assert result.confidence == MappingConfidence.OVERRIDE
+        assert result.blocked is None
+
+    @pytest.mark.parametrize(
+        ("formula", "attr"),
+        [
+            ("other/tap/flux", "flux"),
+            ("some/tap/helm", "kubernetes-helm"),
+            ("some/tap/ripgrep", "ripgrep"),
+            ("some/tap/python@3.13", "python313"),
+            ("some/tap/pyenv", "pyenv"),
+        ],
+    )
+    def test_other_tap_formula_is_blocked(self, formula: str, attr: str) -> None:
+        result = get_nixpkgs_equivalent(formula)
+        assert result is not None
+        assert result.attr_name == attr
+        assert result.blocked == "third_party_tap"
+
+    def test_tapped_lookup_does_not_mutate_shared_table_entry(self) -> None:
+        assert get_nixpkgs_equivalent("some/tap/helm").blocked == "third_party_tap"  # type: ignore[union-attr]
+        bare = get_nixpkgs_equivalent("helm")
+        assert bare is not None
+        assert bare.blocked is None
+        assert BREW_TO_NIXPKGS["helm"].blocked is None  # type: ignore[union-attr]
+
+
+class TestVersionedNames:
+    @pytest.mark.parametrize(
+        "formula",
+        ["python@3.15", "node@22", "openjdk@17", "postgresql@19", "php@8.4"],
+    )
+    def test_known_version_is_usable(self, formula: str) -> None:
+        result = get_nixpkgs_equivalent(formula)
+        assert result is not None
+        assert result.attr_name in NIXPKGS_VERSIONED_ATTRS
+        assert result.blocked is None
+
+    @pytest.mark.parametrize(
+        ("formula", "attr"),
+        [
+            ("python@3.8", "python38"),
+            ("python@3.16", "python316"),
+            ("node@20", "nodejs_20"),
+            ("openjdk@19", "jdk19"),
+            ("postgresql@13", "postgresql_13"),
+            ("postgresql@20", "postgresql_20"),
+            ("php@8.2", "php82"),
+        ],
+    )
+    def test_unknown_version_is_blocked_not_in_nixpkgs(self, formula: str, attr: str) -> None:
+        result = get_nixpkgs_equivalent(formula)
+        assert result is not None
+        assert result.attr_name == attr
+        assert result.blocked == "not_in_nixpkgs"
+
+
+class TestConfidence:
+    @pytest.mark.parametrize(
+        ("formula", "confidence"),
+        [
+            ("node", MappingConfidence.OVERRIDE),
+            ("ripgrep", MappingConfidence.OVERRIDE),
+            ("python@3.13", MappingConfidence.VERSIONED_PATTERN),
+            ("some-random-cli-tool", MappingConfidence.IDENTITY_GUESS),
+            ("flux", MappingConfidence.IDENTITY_GUESS),
+            ("gnu-sed", MappingConfidence.IDENTITY_GUESS),
+            ("llama.cpp", MappingConfidence.IDENTITY_GUESS),
+        ],
+    )
+    def test_confidence(self, formula: str, confidence: MappingConfidence) -> None:
+        result = get_nixpkgs_equivalent(formula)
+        assert result is not None
+        assert result.confidence == confidence
+
+    def test_equality_ignores_confidence_and_blocked(self) -> None:
+        guessed = NixpkgsEquivalent("x", confidence=MappingConfidence.IDENTITY_GUESS, blocked="unfree")
+        assert guessed == NixpkgsEquivalent("x")
+        assert guessed != NixpkgsEquivalent("x", note="n")
