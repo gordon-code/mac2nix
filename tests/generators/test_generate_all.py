@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,11 @@ from unittest.mock import patch
 
 import pytest
 
+from mac2nix._brew_taps import tap_input_name
 from mac2nix.generators import GenerateError, generate_all
+from mac2nix.generators._flake_blocks import write_atomic
+from mac2nix.generators.scaffold import init_framework
+from mac2nix.models.application import BrewCask, BrewFormula, HomebrewState
 from mac2nix.models.preferences import PreferencesDomain, PreferencesResult
 from mac2nix.models.services import ShellConfig, ShellFramework
 from mac2nix.models.system import SystemConfig
@@ -283,6 +288,47 @@ class TestGenerateAllWallpaperAsset:
         assert asset_path.read_bytes() == _JPEG_MAGIC
 
 
+class TestGenerateAllSidecarWrites:
+    """The sidecar can hold the only copy of the pins and the moved formulae, so a write never truncates it."""
+
+    def test_a_failed_write_of_the_imports_hash_leaves_the_old_sidecar(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+        before = (host_dir / _META).read_text()
+
+        with (
+            patch("mac2nix.generators.write_atomic", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            generate_all(_full_state(), output_dir, "myhost", {"preferences"})
+
+        assert (host_dir / _META).read_text() == before
+
+    def test_the_wallpaper_hash_and_the_imports_hash_are_both_written_atomically(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+        home = tmp_path / "home"
+        (home / "Pictures").mkdir(parents=True)
+        source = home / "Pictures" / "sunset.jpg"
+        source.write_bytes(_JPEG_MAGIC)
+        written: list[Path] = []
+
+        def spy(path: Path, text: str) -> None:
+            written.append(path)
+            write_atomic(path, text)
+
+        with (
+            patch("mac2nix.generators.preferences.Path.home", return_value=home),
+            patch("mac2nix.generators.write_atomic", side_effect=spy),
+        ):
+            generate_all(_state_with_wallpaper(source), output_dir, "myhost", {"preferences"})
+
+        assert written == [host_dir / _META, host_dir / _META]
+        meta = json.loads((host_dir / _META).read_text())
+        assert "wallpaper_asset_hash" in meta
+        assert "generate_imports_hash" in meta
+
+
 def _fish_shell() -> ShellConfig:
     return ShellConfig(
         shell_type="fish",
@@ -455,3 +501,528 @@ class TestGenerateAllShell:
 
         assert result.ran == {"shell"}
         assert result.unrecognized == frozenset({"bogus"})
+
+
+# ---------------------------------------------------------------------------
+# homebrew domain
+# ---------------------------------------------------------------------------
+
+_META = ".mac2nix-meta.json"
+
+
+def _brew_state(**kwargs: Any) -> SystemState:
+    """A scan holding Homebrew state; tap_urls is passed (even empty), as a current scan does."""
+    kwargs.setdefault("tap_urls", {})
+    return SystemState(hostname="h", macos_version="26.0", architecture="arm64", homebrew=HomebrewState(**kwargs))
+
+
+def _formulae(*names: str) -> list[BrewFormula]:
+    return [BrewFormula(name=name) for name in names]
+
+
+def _repo(tmp_path: Path, *hosts: str) -> tuple[Path, list[Path]]:
+    output_dir = tmp_path / "repo"
+    init_framework(output_dir)
+    return output_dir, [_register_fake_host(output_dir, host) for host in hosts]
+
+
+def _snapshot(output_dir: Path) -> dict[str, bytes]:
+    return {str(p.relative_to(output_dir)): p.read_bytes() for p in sorted(output_dir.rglob("*")) if p.is_file()}
+
+
+def _sidecar(host_dir: Path) -> dict[str, Any]:
+    return json.loads((host_dir / _META).read_text())
+
+
+def _flake_inputs(output_dir: Path) -> str:
+    text = (output_dir / "flake.nix").read_text()
+    return text[text.index("# MAC2NIX:TAPS:BEGIN") : text.index("# MAC2NIX:TAPS:END")]
+
+
+_HOMEBREW_FILES = ("homebrew-packages.nix", "packages.nix", "homebrew-migration-report.json")
+
+
+class TestGenerateAllHomebrew:
+    def test_all_three_domains_write_every_file_and_import(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        state = _full_state()
+        state.shell = _fish_shell()
+        state.homebrew = HomebrewState(tap_urls={}, formulae=_formulae("node", "pyenv"))
+
+        result = generate_all(state, output_dir, "myhost", {"preferences", "shell", "homebrew"})
+
+        assert result.ran == {"preferences", "shell", "homebrew"}
+        assert result.skipped == {}
+        for name in ("preferences.nix", "shell.nix", *_HOMEBREW_FILES):
+            assert (host_dir / name).is_file(), name
+        config = (host_dir / "configuration.nix").read_text()
+        for name in ("preferences.nix", "shell.nix", "homebrew-packages.nix"):
+            assert f"./{name}" in config
+
+    def test_homebrew_alone(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        state = _brew_state(taps=["acme/tools"], formulae=_formulae("node", "pyenv"))
+
+        result = generate_all(state, output_dir, "myhost", {"homebrew"})
+
+        assert result.ran == {"homebrew"}
+        assert result.skipped == {}
+        assert result.homebrew_taps == {"acme/tools": "github:acme/homebrew-tools"}
+        assert result.homebrew_report == host_dir / "homebrew-migration-report.json"
+        assert json.loads((host_dir / "homebrew-migration-report.json").read_text()) == result.homebrew_audit_manifest
+        assert {e["name"] for e in result.homebrew_audit_manifest or []} == {"node", "pyenv"}
+        assert not (host_dir / "preferences.nix").exists()
+        assert not (host_dir / "shell.nix").exists()
+        config = (host_dir / "configuration.nix").read_text()
+        assert "./homebrew-packages.nix" in config
+        assert "./preferences.nix" not in config
+        assert "pkgs.nodejs" in (host_dir / "packages.nix").read_text()
+        assert _sidecar(host_dir)["homebrew_taps"] == {"acme/tools": "github:acme/homebrew-tools"}
+
+    def test_a_rerun_with_no_domains_keeps_the_import(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "myhost", {"homebrew"})
+
+        result = generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "myhost", set())
+
+        assert result.ran == set()
+        assert "./homebrew-packages.nix" in (host_dir / "configuration.nix").read_text()
+
+    def test_an_unknown_domain_is_reported_beside_homebrew(self, tmp_path: Path) -> None:
+        output_dir, _hosts = _repo(tmp_path, "myhost")
+
+        result = generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "myhost", {"homebrew", "bogus"})
+
+        assert result.ran == {"homebrew"}
+        assert result.unrecognized == frozenset({"bogus"})
+
+    def test_a_rerun_with_no_domains_keeps_all_three_imports(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        state = _full_state()
+        state.shell = _fish_shell()
+        state.homebrew = HomebrewState(tap_urls={}, formulae=_formulae("pyenv"))
+        generate_all(state, output_dir, "myhost", {"preferences", "shell", "homebrew"})
+
+        result = generate_all(state, output_dir, "myhost", set())
+
+        assert result.ran == set()
+        config = (host_dir / "configuration.nix").read_text()
+        for name in ("preferences.nix", "shell.nix", "homebrew-packages.nix"):
+            assert f"./{name}" in config
+
+    @pytest.mark.parametrize(
+        ("scenario", "expected_reason"),
+        [
+            ("not_scanned", "not scanned"),
+            ("older_scan", "predates Homebrew tap capture"),
+            ("no_packages", "no Homebrew packages were found in the scan"),
+            ("unreadable", "could not read Homebrew's services and pins; scan again"),
+            ("no_taps_block", "MAC2NIX:TAPS block"),
+        ],
+    )
+    @pytest.mark.parametrize("earlier", [True, False])
+    def test_a_skipped_domain_writes_nothing_and_names_the_earlier_file(
+        self, tmp_path: Path, scenario: str, expected_reason: str, *, earlier: bool
+    ) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        if earlier:
+            generate_all(_brew_state(formulae=_formulae("node", "pyenv")), output_dir, "myhost", {"homebrew"})
+        if scenario == "no_taps_block":
+            flake = output_dir / "flake.nix"
+            flake.write_text(
+                flake.read_text().replace("# MAC2NIX:TAPS:BEGIN", "# x").replace("# MAC2NIX:TAPS:END", "# y")
+            )
+        state = {
+            "not_scanned": SystemState(hostname="h", macos_version="26.0", architecture="arm64"),
+            "older_scan": SystemState(
+                hostname="h",
+                macos_version="26.0",
+                architecture="arm64",
+                homebrew=HomebrewState(formulae=_formulae("node")),
+            ),
+            "no_packages": _brew_state(taps=["acme/tools"]),
+            "unreadable": _brew_state(formulae=_formulae("node"), unreadable=["services", "pins"]),
+            "no_taps_block": _brew_state(formulae=_formulae("node")),
+        }[scenario]
+        before = _snapshot(output_dir)
+
+        result = generate_all(state, output_dir, "myhost", {"homebrew"})
+
+        assert result.ran == set()
+        assert result.homebrew_audit_manifest is None
+        assert result.homebrew_report is None
+        reason = result.skipped["homebrew"]
+        assert ("homebrew-packages.nix" in reason) is earlier
+        assert expected_reason in reason
+        after = _snapshot(output_dir)
+        assert after["flake.nix"] == before["flake.nix"]
+        if earlier:
+            assert after == before
+        else:
+            assert not any((host_dir / name).exists() for name in _HOMEBREW_FILES)
+            sidecar = _sidecar(host_dir)
+            assert "homebrew_taps" not in sidecar
+            assert "homebrew_migrated" not in sidecar
+
+    def test_an_empty_scan_is_reported_before_the_unreadable_parts(self, tmp_path: Path) -> None:
+        output_dir, _hosts = _repo(tmp_path, "myhost")
+
+        result = generate_all(_brew_state(unreadable=["services"]), output_dir, "myhost", {"homebrew"})
+
+        assert "no Homebrew packages were found" in result.skipped["homebrew"]
+
+    def test_a_left_over_packages_file_alone_is_named_in_the_skip_reason(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        (host_dir / "packages.nix").write_text("{ }\n")
+
+        result = generate_all(
+            SystemState(hostname="h", macos_version="26.0", architecture="arm64"), output_dir, "myhost", {"homebrew"}
+        )
+
+        assert "packages.nix" in result.skipped["homebrew"]
+        assert "homebrew-packages.nix" not in result.skipped["homebrew"]
+
+
+class TestGenerateAllHomebrewTaps:
+    def test_generating_one_host_keeps_the_other_hosts_inputs(self, tmp_path: Path) -> None:
+        output_dir, [dir_a, dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
+        generate_all(_brew_state(taps=["acme/extra"], formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
+
+        block = _flake_inputs(output_dir)
+        name_tools = tap_input_name("acme/tools", "github:acme/homebrew-tools")
+        name_extra = tap_input_name("acme/extra", "github:acme/homebrew-extra")
+        assert name_tools in block
+        assert name_extra in block
+        assert f"inputs.{json.dumps(name_tools)}" in (dir_a / "homebrew-packages.nix").read_text()
+        assert f"inputs.{json.dumps(name_extra)}" in (dir_b / "homebrew-packages.nix").read_text()
+
+        generate_all(_brew_state(taps=[], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
+
+        block = _flake_inputs(output_dir)
+        assert name_tools not in block
+        assert name_extra in block
+
+    def test_two_hosts_with_different_refs_for_one_tap_each_name_their_own_input(self, tmp_path: Path) -> None:
+        output_dir, [dir_a, dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
+        custom = "https://git.example.com/acme/tools"
+        generate_all(
+            _brew_state(taps=["acme/tools"], tap_urls={"acme/tools": custom}, formulae=_formulae("pyenv")),
+            output_dir,
+            "hostb",
+            {"homebrew"},
+        )
+
+        ref_a = "github:acme/homebrew-tools"
+        ref_b = f"git+{custom}"
+        name_a, name_b = tap_input_name("acme/tools", ref_a), tap_input_name("acme/tools", ref_b)
+        block = _flake_inputs(output_dir)
+        assert f"url = {json.dumps(ref_a)}" in block
+        assert f"url = {json.dumps(ref_b)}" in block
+        assert json.dumps(name_a) in (dir_a / "homebrew-packages.nix").read_text()
+        assert json.dumps(name_b) in (dir_b / "homebrew-packages.nix").read_text()
+        assert json.dumps(name_b) not in (dir_a / "homebrew-packages.nix").read_text()
+
+    def test_a_recorded_ref_is_kept_for_a_tap_without_a_git_remote(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        recorded = "git+https://git.example.com/acme/tools"
+        meta = _sidecar(host_dir)
+        meta["homebrew_taps"] = {"acme/tools": recorded}
+        (host_dir / _META).write_text(json.dumps(meta))
+
+        result = generate_all(
+            _brew_state(taps=["acme/tools"], tap_urls={"acme/tools": ""}, formulae=_formulae("pyenv")),
+            output_dir,
+            "myhost",
+            {"homebrew"},
+        )
+
+        assert result.homebrew_taps == {"acme/tools": recorded}
+        assert result.homebrew_kept_taps == frozenset({"acme/tools"})
+        assert result.homebrew_lost_taps == {}
+
+    def test_a_tap_whose_remote_can_no_longer_be_read_is_reported_with_its_old_ref(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        recorded = "git+https://git.example.com/acme/tools"
+        meta = _sidecar(host_dir)
+        meta["homebrew_taps"] = {"acme/tools": recorded, "acme/gone": "github:acme/homebrew-gone"}
+        (host_dir / _META).write_text(json.dumps(meta))
+
+        result = generate_all(
+            _brew_state(taps=["acme/tools"], tap_urls={"acme/tools": None}, formulae=_formulae("pyenv")),
+            output_dir,
+            "myhost",
+            {"homebrew"},
+        )
+
+        assert result.homebrew_taps == {}
+        assert result.homebrew_kept_taps == frozenset()
+        assert result.homebrew_lost_taps == {"acme/tools": recorded}
+        assert _sidecar(host_dir)["homebrew_taps"] == {}
+
+    def test_a_failure_in_the_taps_step_restores_the_sidecar_and_writes_no_file(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        flake = output_dir / "flake.nix"
+        # Both markers still occur, so the domain runs, but the block cannot be rebuilt.
+        flake.write_text(
+            flake.read_text().replace("# MAC2NIX:TAPS:BEGIN", "# MAC2NIX:TAPS:BEGIN\n    # MAC2NIX:TAPS:BEGIN", 1)
+        )
+        before = _snapshot(output_dir)
+
+        with pytest.raises(GenerateError, match="MAC2NIX:TAPS"):
+            generate_all(
+                _brew_state(taps=["acme/tools"], formulae=_formulae("node")), output_dir, "myhost", {"homebrew"}
+            )
+
+        assert _snapshot(output_dir) == before
+        assert not any((host_dir / name).exists() for name in _HOMEBREW_FILES)
+
+    def test_an_unexpected_error_in_the_taps_step_also_restores_the_sidecar(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        before = _snapshot(output_dir)
+
+        with (
+            patch("mac2nix.generators.rebuild_taps_block", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            generate_all(
+                _brew_state(taps=["acme/tools"], formulae=_formulae("node")), output_dir, "myhost", {"homebrew"}
+            )
+
+        assert _snapshot(output_dir) == before
+        assert not any((host_dir / name).exists() for name in _HOMEBREW_FILES)
+
+    def test_a_failed_sidecar_write_leaves_the_old_sidecar(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        before = _snapshot(output_dir)
+
+        with (
+            patch("mac2nix.generators.write_atomic", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            generate_all(_brew_state(formulae=_formulae("node")), output_dir, "myhost", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+        assert not any((host_dir / name).exists() for name in _HOMEBREW_FILES)
+
+    def test_a_second_run_over_the_same_state_changes_nothing_and_warns_about_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        output_dir, _hosts = _repo(tmp_path, "myhost")
+        state = _brew_state(taps=["acme/tools"], formulae=_formulae("node", "pyenv"), casks=[BrewCask(name="app")])
+        generate_all(state, output_dir, "myhost", {"homebrew"})
+        before = _snapshot(output_dir)
+
+        with caplog.at_level(logging.WARNING):
+            generate_all(state, output_dir, "myhost", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("content", ["{not json", "[]", '"text"', ""])
+    def test_a_corrupt_sidecar_is_a_generate_error(self, tmp_path: Path, content: str) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        (host_dir / _META).write_text(content)
+        before = _snapshot(output_dir)
+
+        with pytest.raises(GenerateError):
+            generate_all(_brew_state(formulae=_formulae("node")), output_dir, "myhost", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+
+    def test_another_hosts_bad_pin_is_a_generate_error_that_leaves_this_host_untouched(self, tmp_path: Path) -> None:
+        output_dir, [dir_a, dir_b] = _repo(tmp_path, "hosta", "hostb")
+        meta = _sidecar(dir_b)
+        meta["homebrew_taps"] = {"acme/tools": "path:/zzz-secret"}
+        (dir_b / _META).write_text(json.dumps(meta))
+        before = _snapshot(output_dir)
+
+        with pytest.raises(GenerateError) as excinfo:
+            generate_all(_brew_state(formulae=_formulae("node")), output_dir, "hosta", {"homebrew"})
+
+        assert "zzz-secret" not in str(excinfo.value)
+        assert _snapshot(output_dir) == before
+        assert not (dir_a / "homebrew-packages.nix").exists()
+
+
+class TestGenerateAllHomebrewScanFile:
+    def test_a_scan_written_to_json_and_read_back_runs(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        scan = tmp_path / "scan.json"
+        _brew_state(
+            taps=["acme/tools", "acme/local"],
+            tap_urls={"acme/local": None},
+            formulae=_formulae("node", "pyenv"),
+        ).to_json(scan)
+
+        result = generate_all(SystemState.from_json(scan), output_dir, "myhost", {"homebrew"})
+
+        assert result.ran == {"homebrew"}
+        assert list(result.homebrew_taps) == ["acme/tools"]
+        assert "acme/local" in (host_dir / "homebrew-packages.nix").read_text()
+
+    def test_an_older_scan_file_without_tap_urls_is_skipped_with_the_reason(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        scan = tmp_path / "scan.json"
+        _brew_state(taps=["acme/tools"], formulae=_formulae("node")).to_json(scan)
+        data = json.loads(scan.read_text())
+        del data["homebrew"]["tap_urls"]
+        scan.write_text(json.dumps(data))
+
+        result = generate_all(SystemState.from_json(scan), output_dir, "myhost", {"homebrew"})
+
+        assert result.ran == set()
+        assert "predates Homebrew tap capture" in result.skipped["homebrew"]
+        assert not (host_dir / "homebrew-packages.nix").exists()
+
+    def test_a_scan_file_from_before_the_unreadable_field_is_treated_as_complete(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        scan = tmp_path / "scan.json"
+        _brew_state(formulae=_formulae("node")).to_json(scan)
+        data = json.loads(scan.read_text())
+        del data["homebrew"]["unreadable"]
+        scan.write_text(json.dumps(data))
+
+        result = generate_all(SystemState.from_json(scan), output_dir, "myhost", {"homebrew"})
+
+        assert result.ran == {"homebrew"}
+        assert (host_dir / "homebrew-packages.nix").is_file()
+
+
+class TestGenerateAllHomebrewMovedEarlier:
+    @staticmethod
+    def _packages(host_dir: Path) -> str:
+        return (host_dir / "packages.nix").read_text()
+
+    @staticmethod
+    def _entry(result: Any, name: str) -> dict[str, Any]:
+        return next(e for e in result.homebrew_audit_manifest if e["kind"] == "formula" and e["name"] == name)
+
+    def test_the_sidecar_records_the_formulae_that_moved(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+
+        generate_all(_brew_state(formulae=_formulae("node", "ripgrep", "pyenv")), output_dir, "myhost", {"homebrew"})
+
+        assert sorted(_sidecar(host_dir)["homebrew_migrated"]) == ["node", "ripgrep"]
+
+    def test_a_formula_uninstalled_since_stays_in_packages_and_is_marked(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        generate_all(_brew_state(formulae=_formulae("node", "ripgrep")), output_dir, "myhost", {"homebrew"})
+
+        result = generate_all(_brew_state(formulae=_formulae("node", "pyenv")), output_dir, "myhost", {"homebrew"})
+
+        assert "pkgs.ripgrep" in self._packages(host_dir)
+        assert "pkgs.nodejs" in self._packages(host_dir)
+        assert self._entry(result, "ripgrep")["moved_earlier"] is True
+        assert self._entry(result, "node")["moved_earlier"] is False
+        assert sorted(_sidecar(host_dir)["homebrew_migrated"]) == ["node", "ripgrep"]
+
+    def test_a_formula_the_scan_still_contains_follows_the_scan(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        generate_all(_brew_state(formulae=_formulae("node", "ripgrep")), output_dir, "myhost", {"homebrew"})
+        pinned = BrewFormula(name="ripgrep", pinned=True)
+
+        result = generate_all(
+            _brew_state(formulae=[BrewFormula(name="node"), pinned]), output_dir, "myhost", {"homebrew"}
+        )
+
+        assert "pkgs.ripgrep" not in self._packages(host_dir)
+        assert self._entry(result, "ripgrep")["exclude_reason"] == "pinned"
+        assert _sidecar(host_dir)["homebrew_migrated"] == ["node"]
+
+    def test_a_kept_attribute_counts_in_the_multiple_versions_rule(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        generate_all(_brew_state(formulae=_formulae("python@3.13")), output_dir, "myhost", {"homebrew"})
+
+        result = generate_all(_brew_state(formulae=_formulae("python@3.12")), output_dir, "myhost", {"homebrew"})
+
+        assert self._entry(result, "python@3.12")["exclude_reason"] == "multiple_versions"
+        assert "pkgs.python312" not in self._packages(host_dir)
+
+    @pytest.mark.parametrize(
+        "value",
+        ["zzz-secret", ["a b zzz-secret"], [1], ['zzz"secret'], ["a/b"], {"zzz-secret": 1}],
+    )
+    def test_invalid_recorded_data_is_a_generate_error_without_the_value(self, tmp_path: Path, value: Any) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        meta = _sidecar(host_dir)
+        meta["homebrew_migrated"] = value
+        (host_dir / _META).write_text(json.dumps(meta))
+        before = _snapshot(output_dir)
+
+        with pytest.raises(GenerateError) as excinfo:
+            generate_all(_brew_state(formulae=_formulae("node")), output_dir, "myhost", {"homebrew"})
+
+        assert "zzz" not in str(excinfo.value)
+        assert _snapshot(output_dir) == before
+
+    def test_the_whole_life_of_a_moved_formula(self, tmp_path: Path) -> None:
+        """Run, uninstall from Homebrew, rescan, reinstall by hand, add a same-named cask, delete the name."""
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        moved = lambda: _sidecar(host_dir)["homebrew_migrated"]  # noqa: E731
+
+        first = generate_all(
+            _brew_state(formulae=_formulae("jq", "ripgrep", "pyenv")), output_dir, "myhost", {"homebrew"}
+        )
+        assert moved() == ["jq", "ripgrep"]
+        assert self._entry(first, "jq")["moved_earlier"] is False
+
+        # Both were uninstalled from Homebrew: the scan no longer has them, packages.nix keeps them.
+        second = generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "myhost", {"homebrew"})
+        assert "pkgs.jq" in self._packages(host_dir)
+        assert "pkgs.ripgrep" in self._packages(host_dir)
+        assert [self._entry(second, n)["moved_earlier"] for n in ("jq", "ripgrep")] == [True, True]
+        assert moved() == ["jq", "ripgrep"]
+
+        # ripgrep is installed by hand again: the scan has it, and its result follows the scan.
+        third = generate_all(_brew_state(formulae=_formulae("pyenv", "ripgrep")), output_dir, "myhost", {"homebrew"})
+        assert self._entry(third, "ripgrep")["moved_earlier"] is False
+        assert self._entry(third, "jq")["moved_earlier"] is True
+        assert moved() == ["jq", "ripgrep"]
+
+        # A cask named jq appears: the recorded formula no longer qualifies, and the report says why.
+        fourth = generate_all(
+            _brew_state(formulae=_formulae("pyenv", "ripgrep"), casks=[BrewCask(name="jq")]),
+            output_dir,
+            "myhost",
+            {"homebrew"},
+        )
+        jq = self._entry(fourth, "jq")
+        assert (jq["moved_earlier"], jq["migrated"], jq["exclude_reason"]) == (True, False, "cask_pairing")
+        assert "pkgs.jq" not in self._packages(host_dir)
+        assert "pkgs.ripgrep" in self._packages(host_dir)
+        assert moved() == ["ripgrep"]
+
+        # The user deletes the name from the sidecar: ripgrep leaves packages.nix on the next run.
+        meta = _sidecar(host_dir)
+        meta["homebrew_migrated"] = []
+        (host_dir / _META).write_text(json.dumps(meta))
+        generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "myhost", {"homebrew"})
+        assert "pkgs.ripgrep" not in self._packages(host_dir)
+        assert moved() == []
+
+    def test_a_scan_with_no_packages_changes_nothing_and_says_how_to_drop_a_tool(self, tmp_path: Path) -> None:
+        output_dir, _hosts = _repo(tmp_path, "myhost")
+        generate_all(_brew_state(formulae=_formulae("ripgrep")), output_dir, "myhost", {"homebrew"})
+        before = _snapshot(output_dir)
+
+        result = generate_all(_brew_state(), output_dir, "myhost", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+        assert "edit packages.nix by hand" in result.skipped["homebrew"]
+        assert "delete its name from homebrew_migrated in .mac2nix-meta.json" in result.skipped["homebrew"]
+
+    def test_the_hint_to_edit_packages_is_only_for_an_empty_scan_and_an_existing_packages_file(
+        self, tmp_path: Path
+    ) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        empty = generate_all(_brew_state(), output_dir, "myhost", {"homebrew"})
+        assert "by hand" not in empty.skipped["homebrew"]
+
+        (host_dir / "packages.nix").write_text("{ }\n")
+        older = SystemState(
+            hostname="h", macos_version="26.0", architecture="arm64", homebrew=HomebrewState(formulae=_formulae("node"))
+        )
+        assert "by hand" not in generate_all(older, output_dir, "myhost", {"homebrew"}).skipped["homebrew"]
+        assert "by hand" in generate_all(_brew_state(), output_dir, "myhost", {"homebrew"}).skipped["homebrew"]

@@ -1,0 +1,11 @@
+{ pkgs, ... }:
+
+{
+  # A plain assignment, not lib.mkDefault: a default-priority list is discarded
+  # as soon as another module defines home.packages.
+  home.packages = [
+<% for package in packages %>
+    << package >>
+<% endfor %>
+  ];
+}

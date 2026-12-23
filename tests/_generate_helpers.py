@@ -20,9 +20,10 @@ from mac2nix.generators.scaffold import _read_template, _render_placeholders
 def _register_fake_host(output_dir: Path, hostname: str, username: str = "testuser") -> Path:
     """Build a minimal, real-template-backed registered host without real age-keygen/sops.
 
-    generate_all() only reads/writes configuration.nix and .mac2nix-meta.json
-    -- it never touches secrets/flake.nix, so a full add_host() isn't needed
-    for these unit tests.
+    generate_all() reads and writes configuration.nix and .mac2nix-meta.json
+    and, for the homebrew domain, flake.nix (which init_framework() writes);
+    it never touches secrets, so a full add_host() isn't needed for these
+    unit tests.
     """
     host_dir = output_dir / "hosts" / "darwin" / hostname
     host_dir.mkdir(parents=True)
