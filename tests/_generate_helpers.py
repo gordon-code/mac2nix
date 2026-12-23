@@ -15,6 +15,11 @@ import pytest
 
 from mac2nix.generators._nix_render import nix_string
 from mac2nix.generators.scaffold import _read_template, _render_placeholders
+from mac2nix.models.application import BrewFormula
+
+
+def _formulae(*names: str) -> list[BrewFormula]:
+    return [BrewFormula(name=name) for name in names]
 
 
 def _register_fake_host(output_dir: Path, hostname: str, username: str = "testuser") -> Path:

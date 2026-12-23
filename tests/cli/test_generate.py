@@ -14,12 +14,12 @@ from click.testing import CliRunner
 from mac2nix.cli import main
 from mac2nix.generators import GenerateResult
 from mac2nix.generators.scaffold import init_framework
-from mac2nix.models.application import BrewCask, BrewFormula, HomebrewState
+from mac2nix.models.application import BrewCask, HomebrewState
 from mac2nix.models.preferences import PreferencesDomain, PreferencesResult
 from mac2nix.models.services import ShellConfig
 from mac2nix.models.system import SystemConfig
 from mac2nix.models.system_state import SystemState
-from tests._generate_helpers import _register_fake_host
+from tests._generate_helpers import _formulae, _register_fake_host
 
 
 def _write_scan_file(path: Path) -> None:
@@ -478,10 +478,6 @@ def _run_brew(tmp_path: Path, *extra: str, scan: dict[str, Any] | None = None, h
         main, ["generate", str(output_dir), "--hostname", "myhost", "--scan-file", str(scan_file), *extra]
     )
     return result, host_dir
-
-
-def _formulae(*names: str) -> list[BrewFormula]:
-    return [BrewFormula(name=name) for name in names]
 
 
 def _stop_line(output: str) -> str:

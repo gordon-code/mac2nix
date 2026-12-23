@@ -36,6 +36,7 @@ _MAX_APP_ID = 2**63 - 1  # the largest integer Nix holds
 _MAX_SHOWN = 100
 
 _NO_CHECKSUM_COMMENT = "the cask declares no checksum, so its download is not verified"
+_UNKNOWN_CHECKSUM_COMMENT = "the scan could not tell whether this cask has a checksum; without one, a new install fails"
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,7 +306,8 @@ def _split_casks(state: HomebrewState, pinned: Mapping[str, str]) -> tuple[list[
             value = {"name": cask.name, "args": {"require_sha": False}}
             casks.append({"value": value, "comment": _NO_CHECKSUM_COMMENT})
         else:
-            casks.append({"value": cask.name, "comment": None})
+            comment = _UNKNOWN_CHECKSUM_COMMENT if cask.has_checksum is None else None
+            casks.append({"value": cask.name, "comment": comment})
     return casks, left_out
 
 

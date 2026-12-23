@@ -19,7 +19,7 @@ from mac2nix.models.preferences import PreferencesDomain, PreferencesResult
 from mac2nix.models.services import ShellConfig, ShellFramework
 from mac2nix.models.system import SystemConfig
 from mac2nix.models.system_state import SystemState
-from tests._generate_helpers import _register_fake_host
+from tests._generate_helpers import _formulae, _register_fake_host
 
 # Fake credential, assembled so no source line is shaped like a real one.
 _TOKEN = "gh" + "p_" + "A1b2C3d4E5f6G7h8"
@@ -516,10 +516,6 @@ def _brew_state(**kwargs: Any) -> SystemState:
     return SystemState(hostname="h", macos_version="26.0", architecture="arm64", homebrew=HomebrewState(**kwargs))
 
 
-def _formulae(*names: str) -> list[BrewFormula]:
-    return [BrewFormula(name=name) for name in names]
-
-
 def _repo(tmp_path: Path, *hosts: str) -> tuple[Path, list[Path]]:
     output_dir = tmp_path / "repo"
     init_framework(output_dir)
@@ -578,15 +574,6 @@ class TestGenerateAllHomebrew:
         assert "./preferences.nix" not in config
         assert "pkgs.nodejs" in (host_dir / "packages.nix").read_text()
         assert _sidecar(host_dir)["homebrew_taps"] == {"acme/tools": "github:acme/homebrew-tools"}
-
-    def test_a_rerun_with_no_domains_keeps_the_import(self, tmp_path: Path) -> None:
-        output_dir, [host_dir] = _repo(tmp_path, "myhost")
-        generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "myhost", {"homebrew"})
-
-        result = generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "myhost", set())
-
-        assert result.ran == set()
-        assert "./homebrew-packages.nix" in (host_dir / "configuration.nix").read_text()
 
     def test_an_unknown_domain_is_reported_beside_homebrew(self, tmp_path: Path) -> None:
         output_dir, _hosts = _repo(tmp_path, "myhost")

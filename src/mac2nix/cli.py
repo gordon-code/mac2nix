@@ -22,7 +22,8 @@ from rich.table import Table
 from rich.text import Text
 
 from mac2nix import onepassword
-from mac2nix.generators import RUNBOOK, GenerateResult, generate_all
+from mac2nix.generators import MIGRATED_META_KEY, RUNBOOK, GenerateResult, generate_all
+from mac2nix.generators._flake_blocks import META_FILENAME, TAPS_META_KEY
 from mac2nix.generators.scaffold import add_host, age_key_path, has_hosts_sentinels, init_framework
 from mac2nix.models.system_state import SystemState
 from mac2nix.orchestrator import run_scan
@@ -463,7 +464,7 @@ def _echo_homebrew(result: GenerateResult, output_dir: Path, hostname: str, *, z
     """
     if result.homebrew_report is None:
         return
-    meta_path = result.homebrew_report.parent / ".mac2nix-meta.json"
+    meta_path = result.homebrew_report.parent / META_FILENAME
     manifest = result.homebrew_audit_manifest or []
     scanned = [e for e in manifest if e["kind"] == "formula" and not e["moved_earlier"]]
     moved = sum(e["migrated"] for e in scanned)
@@ -488,13 +489,14 @@ def _echo_homebrew(result: GenerateResult, output_dir: Path, hostname: str, *, z
     if earlier:
         click.echo(
             "To stop installing a formula carried over from an earlier run, "
-            f"delete its name from homebrew_migrated in {meta_path}."
+            f"delete its name from {MIGRATED_META_KEY} in {meta_path}."
         )
     for tap, old_ref in sorted(result.homebrew_lost_taps.items()):
         click.echo(
             f"Tap {tap} is no longer pinned: its remote was refused or could not be read, and this host had recorded "
             f"{old_ref}. If its remote URL holds credentials, set one without them, then scan and generate again. "
-            f'If nix-homebrew manages this Mac, first put "{tap}": "{old_ref}" back under homebrew_taps in {meta_path}.'
+            f'If nix-homebrew manages this Mac, first put "{tap}": "{old_ref}" back under {TAPS_META_KEY} '
+            f"in {meta_path}."
         )
     if result.homebrew_taps:
         click.echo("Taps pinned in flake.nix (the switch installs from these repositories as trusted):")
@@ -610,7 +612,7 @@ def generate(output_dir: Path, hostname: str, scan_file: Path | None, domains: s
         click.echo(f"Skipped {domain}: {reason}")
     if result.unrecognized:
         click.echo(f"Unrecognized (not generated): {', '.join(sorted(result.unrecognized))}")
-    _echo_homebrew_setup(output_dir, hostname, requested="homebrew" in result.skipped, zap=zap)
+    _echo_homebrew_setup(output_dir, hostname, requested="homebrew" in requested_domains, zap=zap)
 
 
 @main.command()

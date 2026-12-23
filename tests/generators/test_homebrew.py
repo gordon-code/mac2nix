@@ -14,6 +14,7 @@ import pytest
 from mac2nix._brew_taps import tap_input_name
 from mac2nix.generators.homebrew import HomebrewGeneratorOutput, generate_homebrew
 from mac2nix.models.application import BrewCask, BrewFormula, BrewService, HomebrewState, MasApp
+from tests._generate_helpers import _formulae
 
 _MANIFEST_KEYS = {
     "kind",
@@ -32,10 +33,6 @@ def _state(**kwargs: Any) -> HomebrewState:
     """A scanned state; tap_urls is always passed, as a scan does."""
     kwargs.setdefault("tap_urls", {})
     return HomebrewState(**kwargs)
-
-
-def _formulae(*names: str) -> list[BrewFormula]:
-    return [BrewFormula(name=name) for name in names]
 
 
 def _entry(out: HomebrewGeneratorOutput, kind: str, name: str) -> dict[str, Any]:
@@ -280,6 +277,7 @@ class TestRenderedModules:
         assert result["homebrew"]["casks"] == [expected]
         module = generate_homebrew(state).darwin_module
         assert ("no checksum" in module) is (has_checksum is False)
+        assert ("could not tell" in module) is (has_checksum is None)
 
     def test_mas_apps_are_an_attribute_set(self, tmp_path: Path) -> None:
         state = _state(mas_apps=[MasApp(name="Numbers", app_id=2), MasApp(name="Keynote", app_id=1)])
@@ -351,7 +349,8 @@ class TestRenderedValues:
 
         lines = {line.strip() for line in out.darwin_module.splitlines()}
         assert any(line.startswith('{ name = "unsigned"; args = { require_sha = false; }; }') for line in lines)
-        assert {'"signed"', '"unknown"'} <= lines
+        assert '"signed"' in lines
+        assert any(line.startswith('"unknown" # the scan could not tell') for line in lines)
         name = tap_input_name("acme/tools", "github:acme/homebrew-tools")
         assert f'nix-homebrew.taps."acme/homebrew-tools" = inputs.{json.dumps(name)};' in lines
 
