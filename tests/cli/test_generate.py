@@ -644,6 +644,32 @@ class TestGenerateHomebrewDomain:
 
         assert "No homebrew-packages.nix" not in result.output
 
+    def test_all_three_domains_run_together(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        host_dir = _register_fake_host(output_dir, "myhost")
+        scan_file = tmp_path / "scan.json"
+        SystemState(
+            hostname="h",
+            macos_version="26.0",
+            architecture="arm64",
+            preferences=PreferencesResult(
+                domains=[PreferencesDomain(domain_name="com.apple.dock", keys={"tilesize": 48})]
+            ),
+            system=SystemConfig(hostname="h"),
+            shell=ShellConfig(shell_type="fish", config_source="alias ll 'ls -l'\n"),
+            homebrew=HomebrewState(formulae=_formulae("jq", "pyenv")),
+        ).to_json(scan_file)
+
+        args = ["generate", str(output_dir), "--hostname", "myhost", "--scan-file", str(scan_file)]
+        result = CliRunner().invoke(main, [*args, "--domains", "preferences,shell,homebrew"])
+
+        assert result.exit_code == 0, result.output
+        assert "Generated: homebrew, preferences, shell" in result.output
+        assert "Skipped" not in result.output
+        assert f"Report: {host_dir / 'homebrew-migration-report.json'}" in result.output
+        assert (host_dir / "homebrew-packages.nix").is_file()
+
     def test_a_scan_without_tap_capture_is_skipped_with_the_reason(self, tmp_path: Path) -> None:
         output_dir = tmp_path / "repo"
         init_framework(output_dir)
