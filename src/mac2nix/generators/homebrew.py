@@ -29,6 +29,7 @@ from mac2nix.models.application import BrewFormula, HomebrewState
 _PART = r"[A-Za-z0-9][A-Za-z0-9._+@-]*"
 # `name` or `user/tap/name`. fullmatch: `$` would accept a trailing newline.
 _PACKAGE_NAME = re.compile(rf"(?:{_PART}/{_PART}/)?{_PART}")
+_BUILD_OPTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+=@-]*")
 
 _TRUSTED_CONFIDENCE = frozenset({"OVERRIDE", "VERSIONED_PATTERN"})
 _INACTIVE_SERVICE_STATUSES = frozenset({"none", "stopped"})
@@ -192,16 +193,18 @@ def _attr(result: ClassificationResult) -> str:
 
 
 def _multiple_version_attrs(scanned: _Classified, earlier: _Classified) -> set[str]:
-    """Attributes of scanned formulae that migrate but share a family (python, nodejs, jdk, ...) with another version.
+    """Attributes of scanned formulae that would migrate but share a family (python, jdk, ...) with another version.
 
     The family is the attribute without trailing digits and underscores. Two versions
-    of one runtime provide the same commands, which conflict in one profile. A formula
-    moved earlier stays where it is, so only the scanned ones are returned.
+    of one runtime provide the same commands, which conflict in one profile. A version
+    that stays in Homebrew counts too: its commands come first in PATH and would hide
+    those of the one that moves. A formula moved earlier stays where it is, so only the
+    scanned ones are returned.
     """
     families: dict[str, set[str]] = {}
     for _formula, result in [*scanned, *earlier]:
-        if _migrates(result):
-            attr = _attr(result)
+        attr = (result.metadata or {}).get("nixpkgs_attr")
+        if attr is not None:
             families.setdefault(attr.rstrip("0123456789_"), set()).add(attr)
     return {
         _attr(result)
@@ -244,6 +247,8 @@ def _classify_earlier(moved_earlier: Collection[str], state: HomebrewState) -> t
 
 def _brew_value(formula: BrewFormula, restarting: set[str]) -> str | dict[str, Any]:
     attrs: dict[str, Any] = {}
+    if formula.args:
+        attrs["args"] = formula.args
     if formula.link is not None:
         attrs["link"] = formula.link
     if base_name(formula.name) in restarting:
@@ -258,7 +263,7 @@ def _split_formulae(
     manifest: list[dict[str, Any]] = []
     classified: _Classified = []
     for formula in sorted(state.formulae, key=lambda f: f.name):
-        if is_valid_package_name(formula.name):
+        if is_valid_package_name(formula.name) and all(_BUILD_OPTION.fullmatch(arg) for arg in formula.args):
             classified.append((formula, classify_brew_formula(formula, state)))
         else:
             manifest.append(_entry("formula", _shown(formula.name), carried=False, reason="invalid_name"))

@@ -322,7 +322,7 @@ def realistic_homebrew() -> HomebrewState:
     """A scanned Homebrew installation that exercises every part of the homebrew generator.
 
     One formula from a real tap, one that migrates, one with `link` set, one with a running
-    service, a cask with no checksum, one with a checksum and an App Store app.
+    service, one installed with `--HEAD`, a cask with no checksum, one with a checksum and an App Store app.
     """
     return HomebrewState(
         taps=["homebrew/core", OTEL_TAP],
@@ -332,6 +332,7 @@ def realistic_homebrew() -> HomebrewState:
             BrewFormula(name=_MIGRATED_FORMULA),
             BrewFormula(name="zip", link=True),
             BrewFormula(name="mosquitto"),
+            BrewFormula(name="neovim", args=["HEAD"]),
         ],
         casks=[
             BrewCask(name="git-credential-manager", has_checksum=True),
@@ -395,6 +396,7 @@ def test_all_three_domains_build_and_merge_for_real(locked_scaffold: Path, tmp_p
     assert has_line(f'brew "{OTEL_FORMULA}"'), brewfile
     assert has_line('brew "zip", link: true'), brewfile
     assert has_line('brew "mosquitto", restart_service: :changed'), brewfile
+    assert has_line('brew "neovim", args: ["HEAD"]'), brewfile
     assert has_line('cask "git-credential-manager"'), brewfile
     assert has_line(f'cask "{_NO_CHECKSUM_CASK}", args: {{ require_sha: false }}'), brewfile
     assert has_line("cask_args require_sha: true"), brewfile

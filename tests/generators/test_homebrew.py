@@ -99,6 +99,7 @@ class TestSplit:
             (["node", "node@22"], set()),
             (["node@22", "python@3.13"], {"nodejs_22", "python313"}),
             (["openjdk", "openjdk@17"], set()),
+            (["php@8.3", "php@8.4"], set()),
         ],
     )
     def test_two_versions_of_one_runtime_both_stay(self, names: list[str], migrating: set[str]) -> None:
@@ -112,6 +113,45 @@ class TestSplit:
                 assert entry["name"] in out.darwin_module
             else:
                 assert entry["name"] not in out.darwin_module
+
+    @pytest.mark.parametrize(
+        ("formulae", "services", "reasons"),
+        [
+            (_formulae("php", "php@8.4"), [], {"php": "identity_guess", "php@8.4": "multiple_versions"}),
+            (_formulae("node@20", "node@22"), [], {"node@20": "not_in_nixpkgs", "node@22": "multiple_versions"}),
+            (
+                _formulae("postgresql@16", "postgresql@17"),
+                [BrewService(name="postgresql@16", status="started")],
+                {"postgresql@16": "active_launchd_service", "postgresql@17": "multiple_versions"},
+            ),
+            (
+                [BrewFormula(name="python@3.12", pinned=True), BrewFormula(name="python@3.13")],
+                [],
+                {"python@3.12": "pinned", "python@3.13": "multiple_versions"},
+            ),
+        ],
+    )
+    def test_a_version_stays_when_another_one_stays_for_its_own_reason(
+        self, formulae: list[BrewFormula], services: list[BrewService], reasons: dict[str, str]
+    ) -> None:
+        out = generate_homebrew(_state(formulae=formulae, services=services))
+
+        assert {e["name"]: e["exclude_reason"] for e in out.audit_manifest} == reasons
+        assert "pkgs." not in out.home_manager_packages
+
+    def test_a_formula_with_build_options_stays_with_them(self) -> None:
+        formulae = [BrewFormula(name="neovim", args=["HEAD"]), BrewFormula(name="jq")]
+        out = generate_homebrew(_state(formulae=formulae))
+
+        assert '{ name = "neovim"; args = [ "HEAD" ]; }' in out.darwin_module
+        assert {e["name"]: e["exclude_reason"] for e in out.audit_manifest} == {"neovim": "build_options", "jq": None}
+
+    @pytest.mark.parametrize("arg", ['x"]; system("id")', "#{x}", "", "with x", "HEAD\n"])
+    def test_a_formula_with_an_unsafe_build_option_is_left_out(self, arg: str) -> None:
+        out = generate_homebrew(_state(formulae=[BrewFormula(name="widget", args=["HEAD", arg])]))
+
+        assert "widget" not in out.darwin_module
+        assert [(e["carried"], e["exclude_reason"]) for e in out.audit_manifest] == [(False, "invalid_name")]
 
     def test_note_is_recorded_for_node(self) -> None:
         out = generate_homebrew(_state(formulae=_formulae("node", "ripgrep")))

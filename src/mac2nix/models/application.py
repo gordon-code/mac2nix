@@ -64,6 +64,7 @@ class BrewFormula(BaseModel):
     version: str | None = None
     pinned: bool = False
     link: bool | None = None  # None: the dump had no link option
+    args: list[str] = []  # "HEAD" and build options such as "with-x"
 
 
 class BrewCask(BaseModel):

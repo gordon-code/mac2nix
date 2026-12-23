@@ -518,6 +518,22 @@ class TestFormulaLink:
         assert len(formulae) == 1
         assert formulae[0].link is link
 
+    @pytest.mark.parametrize(
+        ("line", "args"),
+        [
+            ('brew "widget"', []),
+            ('brew "widget", args: ["HEAD"]', ["HEAD"]),
+            ('brew "acme/tools/widget", args: ["HEAD", "with-foo"], link: false', ["HEAD", "with-foo"]),
+            ('brew "widget", link: true', []),
+        ],
+    )
+    def test_build_options(self, line: str, args: list[str]) -> None:
+        formulae: list = []
+        HomebrewScanner()._parse_brewfile_line(line, [], formulae, [], [], tap_urls={})
+
+        assert len(formulae) == 1
+        assert formulae[0].args == args
+
 
 class TestCaskChecksums:
     _DUMP = 'cask "firefox"\ncask "iterm2"\ncask "acme/tools/app"\ncask "nullsum"\ncask "absent"\n'

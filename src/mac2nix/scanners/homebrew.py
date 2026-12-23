@@ -21,6 +21,8 @@ _MAS_PATTERN = re.compile(r'^mas\s+"(.+?)",\s*id:\s*(\d+)')
 _TAP_LINE = re.compile(r'tap "(?P<name>[^"]+)"(?:, "(?P<url>[^"]*)")?(?:, trusted: (?:true|\{[^{}]*\}))?')
 _QUOTED = re.compile(r'"[^"]*"')
 _LINK_OPTION = re.compile(r", link: (true|false)(?=,|$)")
+# brew prints args right after the formula name.
+_ARGS_OPTION = re.compile(r'brew "[^"]*", args: \[((?:"[^"]*"(?:, )?)*)\]')
 
 
 def _extract_quoted(line: str) -> str:
@@ -203,7 +205,14 @@ class HomebrewScanner(BaseScannerPlugin):
             if formula_name:
                 # Blank the quoted strings so an argument cannot pose as an option.
                 link = _LINK_OPTION.search(_QUOTED.sub('""', line))
-                formulae.append(BrewFormula(name=formula_name, link=link[1] == "true" if link else None))
+                args = _ARGS_OPTION.match(line)
+                formulae.append(
+                    BrewFormula(
+                        name=formula_name,
+                        link=link[1] == "true" if link else None,
+                        args=[quoted[1:-1] for quoted in _QUOTED.findall(args[1])] if args else [],
+                    )
+                )
         elif line.startswith("cask "):
             cask_name = _extract_quoted(line)
             if cask_name:

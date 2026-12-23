@@ -77,10 +77,11 @@ A cask whose scan showed no checksum gets a comment saying so, and is exempted
 from the scaffold's `require_sha` rule. If the scan could not tell, the comment
 says that, and the cask is not exempted: without a checksum, a new install
 fails. A formula is not moved when a service
-of it is registered, when a cask has the same name, when it is pinned, when its
+of it is registered, when a cask has the same name, when it is pinned, when it
+was installed with `--HEAD` or build options (these are kept), when its
 mapping is only a guess, when it needs an unfree licence or is a different
 program under the same name, or when you have more than one version of the same
-runtime.
+runtime, even if the other one stays in Homebrew for another reason.
 
 Once a formula has moved to nixpkgs, you will uninstall it from Homebrew, and
 your next scan no longer contains it. `generate` therefore records the moved
@@ -112,6 +113,7 @@ codes, which the report also gives for formulae that stay in Homebrew:
 | `active_launchd_service` | A service of the formula is registered with launchd. |
 | `cask_pairing` | A cask with the same name is installed. |
 | `pinned` | The formula is pinned in Homebrew. |
+| `build_options` | The formula was installed with `--HEAD` or a build option. |
 | `unfree` | The nixpkgs package needs an unfree licence. |
 | `not_equivalent` | The nixpkgs package of that name is a different program. |
 | `third_party_tap` | The formula comes from a third-party tap. |
@@ -120,7 +122,7 @@ codes, which the report also gives for formulae that stay in Homebrew:
 | `version_manager` | A version manager (`nvm`, `pyenv`); nixpkgs has no use for it. |
 | `no_nixpkgs_equivalent` | No known nixpkgs package. |
 | `multiple_versions` | More than one version of the same runtime is installed. |
-| `invalid_name` | The name does not look like a Homebrew name. |
+| `invalid_name` | The name, or a build option, does not look like a Homebrew one. |
 | `tap_not_pinnable` | The tap cannot be pinned as a flake input, or is not pinned. |
 | `invalid_app_id` | An App Store app with an ID below 1. |
 
