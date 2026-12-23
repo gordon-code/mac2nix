@@ -280,7 +280,10 @@ remove a tap.
 2. In `.mac2nix-meta.json`, delete the `"<user>/<repo>"` line from `homebrew_taps`.
 3. Scan again and run `generate --domains homebrew`. The tap leaves the `MAC2NIX:TAPS` block, unless
    another host records it too. A host whose `hosts/darwin/<host>` directory still exists counts, even
-   if that Mac is gone: delete the directory or edit its `homebrew_taps`.
+   if that Mac is gone: delete the directory or edit its `homebrew_taps`. The tap is still installed, so
+   `generate` counts it as left out, says that the first switch stops, and writes a "is not pinned"
+   comment into `homebrew-packages.nix`. Ignore that for this tap; a scan and `generate` after step 6
+   clear it.
 4. `git add` the changed files and run the step 3 commands. They must list no `Would uninstall` line
    and only `Would untap: <user>/<repo>`; `Would untrust` and `Would trust` lines are harmless. The
    installed `Library/Taps` still holds the tap, and the check runs before the switch replaces it. If
