@@ -8,7 +8,10 @@ The base image ships with Homebrew, three taps and a set of formulae. The test
 removes most of them, scans the VM with the code under test, generates all
 three domains from that scan and then follows docs/runbooks/homebrew-switch.md
 step by step. The commands come out of that file, so the guide and the test
-cannot drift apart. The retained packages are:
+cannot drift apart. The guide describes the edits of `cleanup` in words, so the
+test makes them with sed; step 8 is left out, as the VM has no fish config.
+After the first switch the two formulae that stay in Homebrew are uninstalled, and
+another switch has to install them, as on a new Mac. The formulae are:
 
 - `jq`, which migrates to nixpkgs and so has to be uninstalled first,
 - `zip`, a core formula that stays in Homebrew,
@@ -207,7 +210,7 @@ async def _copy_age_key_to_vm(vm: TartVMManager, local_key_path: Path, username:
 
 
 # ---------------------------------------------------------------------------
-# The guide: every command the test runs on the way to the switch is read from it.
+# The guide: the commands the test runs on the way to the switch are read from it.
 # ---------------------------------------------------------------------------
 
 
@@ -249,6 +252,7 @@ def _would_uninstall(output: str, header: str = "Would uninstall formulae:") -> 
 
 
 def _assert_nothing_listed(output: str) -> None:
+    assert "Error:" not in output, output
     for header in ("Would uninstall formulae:", "Would uninstall casks:", "Would untap:"):
         assert _would_uninstall(output, header) == [], output
 
@@ -345,6 +349,7 @@ def test_generate_switches_and_matches_scan(  # noqa: PLR0915
         assert report[("formula", _STAYS)]["carried"] is True
         assert report[("formula", OTEL_FORMULA)]["carried"] is True
         host_dir = output_dir / "hosts" / "darwin" / _HOSTNAME
+        assert "fish/functions/mac2nix_broken.fish" in (host_dir / "shell.nix").read_text()
         assert f"pkgs.{_MIGRATED}" in (host_dir / "packages.nix").read_text()
         _nix(["flake", "lock"], output_dir)
 
@@ -396,9 +401,9 @@ def test_generate_switches_and_matches_scan(  # noqa: PLR0915
 
         # --- 4. Resolve /etc files: exactly what the guide lists, and nothing else ---
         step4 = _runbook_blocks("4. Resolve")[0]
-        ok, out = await _in_flake(step4, timeout=300)
-        assert ok, out
-        etc_listed = out.split()
+        ok, out, err = await _sh(step4, timeout=300)
+        assert ok, out + err
+        etc_listed = out.splitlines()
         assert "/etc/nix/nix.custom.conf" in etc_listed, out
         for path in etc_listed:
             await _must(f"sudo -n mv {path} {path}.before-nix-darwin", f"rename {path}")
@@ -433,16 +438,29 @@ def test_generate_switches_and_matches_scan(  # noqa: PLR0915
         if not ok:
             raise VMError(f"the switch failed:\n{switch_out}")
 
+        # --- as on a new Mac: nothing listed is installed, uninstalling took back the trust in the tap formula,
+        # and no cleanup check runs, so the switch has to trust and install both ---
+        survived = await _must(f"{_VM_BREW} list --formula -1 --full-name", "brew list after the first switch")
+        assert set(survived.split()) == {_STAYS, OTEL_FORMULA}, survived
+        await _must(f"{_BREW_ENV}; brew uninstall --formula {_STAYS} {OTEL_FORMULA}", "uninstall listed formulae")
+        emptied = await _must(f"{_VM_BREW} list --formula -1 --full-name", "brew list before the second switch")
+        assert emptied.split() == [], emptied
+        later = _runbook_inline_command("sudo /run/current-system/sw/bin/darwin-rebuild switch").replace(
+            "<host>", _HOSTNAME
+        )
+        ok, install_out = await _in_flake(later)
+        if not ok:
+            raise VMError(f"the switch that installs the listed formulae failed:\n{install_out}")
+        installed = await _must(f"{_VM_BREW} list --formula -1 --full-name", "brew list after the install")
+        assert set(installed.split()) == {_STAYS, OTEL_FORMULA}, installed
+
         # --- cleanup = "check" again: with nix-homebrew's brew and linked taps the check lists nothing, and
         # the switch every later run does goes through ---
         await _must(f"sed -i '' 's/cleanup = \"none\";/cleanup = \"check\";/' {policy}", "cleanup check")
         _assert_nothing_listed(await _check())
-        later = _runbook_inline_command("sudo /run/current-system/sw/bin/darwin-rebuild switch").replace(
-            "<host>", _HOSTNAME
-        )
         ok, later_out = await _in_flake(later)
         if not ok:
-            raise VMError(f"the second switch, with cleanup = check, failed:\n{later_out}")
+            raise VMError(f"the switch with cleanup = check failed:\n{later_out}")
 
         # --- after the switch ---
         ok, _out, err_mkdir = await _exec_with_retry(nix_darwin_vm, ["mkdir", "-p", _VM_BIN_DIR])
@@ -520,7 +538,8 @@ def test_generate_switches_and_matches_scan(  # noqa: PLR0915
         f"full stderr written to {tmp_path / 'switch_stderr.log'}"
     )
 
-    # The migrated tool comes from the Nix profile; the retained formulae and the tap are still Homebrew's.
+    # The migrated tool comes from the Nix profile; a switch installed the other two with Homebrew,
+    # one of them from a pinned tap.
     assert after_switch["jq_path"].strip().startswith("/nix/store/"), after_switch["jq_path"]
     assert after_switch["jq_version"].startswith("jq-"), after_switch["jq_version"]
     assert set(after_switch["brew_formulae"].split()) == {_STAYS, OTEL_FORMULA}, after_switch["brew_formulae"]

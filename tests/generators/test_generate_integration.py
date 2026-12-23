@@ -367,6 +367,7 @@ def locked_scaffold(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 def test_all_three_domains_build_and_merge_for_real(locked_scaffold: Path, tmp_path: Path) -> None:
     """Preferences, shell and Homebrew output compose in one system, and each part is in the merged config."""
+    assert _MIGRATED_FORMULA in REVIEWED_SAME_NAME
     output_dir = tmp_path / "mac2nix-scaffold"
     shutil.copytree(locked_scaffold, output_dir, symlinks=True)
     bin_dir = tmp_path / "fish-bin"
