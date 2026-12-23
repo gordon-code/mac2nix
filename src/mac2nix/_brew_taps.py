@@ -74,6 +74,7 @@ def is_safe_tap_url(url: str) -> bool:
 
 
 def _url_to_ref(url: str) -> str | None:
+    # git@host:path is read as on GitHub-like hosts, where the path is not relative to a home directory.
     parts = _split_url(url)
     if parts is None:
         return None

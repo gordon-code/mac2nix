@@ -419,13 +419,16 @@ class TestTapRemotes:
         state = _parse(runner)
 
         assert state.tap_urls == {"acme/tools": None, "acme/other": None}
+        assert state.unreadable == ["taps"]
 
     def test_a_git_error_leaves_the_tap_unchecked(self, cmd_result, tmp_path: Path) -> None:
         tap_path = tmp_path / "tap"
         (tap_path / ".git").mkdir(parents=True)  # not a repository: git cannot read it
         runner = _BrewRunner(cmd_result, git=True, dump='tap "acme/tools"\n', repository=f"{tap_path}\n")
 
-        assert _parse(runner).tap_urls == {"acme/tools": None}
+        state = _parse(runner)
+        assert state.tap_urls == {"acme/tools": None}
+        assert state.unreadable == []
 
     def test_scaffold_taps_and_taps_with_a_url_need_no_lookup(self, cmd_result) -> None:
         dump = 'tap "homebrew/core"\ntap "Homebrew/Cask"\ntap "Acme/Tools", "https://git.example.com/acme/tools"\n'

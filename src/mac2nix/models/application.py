@@ -98,4 +98,4 @@ class HomebrewState(BaseModel):
     services: list[BrewService] = []
     prefix: str | None = None
     # The parts of the scan that could not be read. A scan file without it counts as complete.
-    unreadable: list[Literal["services", "pins"]] = []
+    unreadable: list[Literal["taps", "pins", "services"]] = []

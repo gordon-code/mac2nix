@@ -7,7 +7,6 @@ import logging
 import re
 import shutil
 from pathlib import Path
-from typing import Literal
 
 from mac2nix._brew_taps import SCAFFOLD_TAPS, base_name, is_safe_tap_url, normalize_tap_name
 from mac2nix.models.application import BrewCask, BrewFormula, BrewService, HomebrewState, MasApp
@@ -52,7 +51,7 @@ class HomebrewScanner(BaseScannerPlugin):
         casks = [c.model_copy(update={"version": cask_versions.get(base_name(c.name), c.version)}) for c in casks]
 
         # Mark pinned formulae
-        unreadable: list[Literal["services", "pins"]] = []
+        unreadable = list(state.unreadable)
         pinned_names = self._get_pinned()
         if pinned_names is None:
             unreadable.append("pins")
@@ -103,12 +102,19 @@ class HomebrewScanner(BaseScannerPlugin):
             if not stripped or stripped.startswith("#"):
                 continue
             self._parse_brewfile_line(stripped, taps, formulae, casks, mas_apps, tap_urls=tap_urls)
-        self._check_remotes_of_default_taps(taps, tap_urls)
+        taps_found = self._check_remotes_of_default_taps(taps, tap_urls)
 
-        return HomebrewState(taps=taps, tap_urls=tap_urls, formulae=formulae, casks=casks, mas_apps=mas_apps)
+        return HomebrewState(
+            taps=taps,
+            tap_urls=tap_urls,
+            formulae=formulae,
+            casks=casks,
+            mas_apps=mas_apps,
+            unreadable=[] if taps_found else ["taps"],
+        )
 
-    def _check_remotes_of_default_taps(self, taps: list[str], tap_urls: dict[str, str | None]) -> None:
-        """Record what a tap that dumps without a remote really is.
+    def _check_remotes_of_default_taps(self, taps: list[str], tap_urls: dict[str, str | None]) -> bool:
+        """Record what a tap that dumps without a remote really is; False if brew did not say where the taps are.
 
         brew prints a remote only when one exists and differs from the default,
         so a local tap (brew tap-new, or one nix-homebrew placed) dumps like
@@ -130,6 +136,7 @@ class HomebrewScanner(BaseScannerPlugin):
             if remote is None:
                 logger.warning("Tap %s could not be checked for a git remote and is not pinned", ascii(tap)[:100])
             tap_urls[name or tap] = None if remote is None else ""
+        return bool(directories) or not valid
 
     @staticmethod
     def _local_remote_state(tap_dir: Path) -> bool | None:
