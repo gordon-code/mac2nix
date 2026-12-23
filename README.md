@@ -91,9 +91,9 @@ from `packages.nix`; `generate` and the report say which, why, and what to do
 (add it to `homebrew.brews` in `configuration.nix`, or install it another way).
 A scan with no packages at all changes nothing, because a failed dump looks the
 same: to drop a tool in that case, edit `packages.nix` and also delete its name
-from `homebrew_migrated`. If the scan could not read Homebrew's services or
-pins, `generate` skips the homebrew domain and asks you to scan again, so a
-formula with a running service is never moved by mistake. For a new or renamed
+from `homebrew_migrated`. If the scan could not read Homebrew's taps, services or
+pins, `generate` skips the homebrew domain and asks you to scan again, so that
+no tap is dropped and no formula with a running service is moved by mistake. For a new or renamed
 host generated from the scan of a Mac that has already switched, copy
 `homebrew_taps` and `homebrew_migrated` from the old host's
 `.mac2nix-meta.json` first: that scan holds neither.

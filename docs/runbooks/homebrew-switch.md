@@ -95,8 +95,8 @@ current directory (or `HOMEBREW_BUNDLE_FILE`) and removes everything that file d
 
 Do not use `darwin-rebuild check`: despite its name, it activates the system once the checks pass.
 
-Expected when nothing installed is missing from the flake: no `Would uninstall` and no `Would untap`
-lines. Other lines, such as `Would untrust`, `Would trust` or one about `brew cleanup`, are harmless.
+Expected when nothing installed is missing from the flake: no `Would uninstall`, no `Would untap` and no
+`Error:` lines. Other lines, such as `Would untrust`, `Would trust` or one about `brew cleanup`, are harmless.
 Otherwise it lists `Would uninstall formulae:`, `Would uninstall casks:` or `Would untap:`. The last one
 names a tap that `generate` could not pin (the generated file has a comment line for it) or that you
 added after the scan. On a Mac that has switched, it can also name a tap you removed: see
@@ -108,8 +108,10 @@ Homebrew there is nothing to check.
   is in neither generated file. `exclude_reason` says why, also for formulae that stay in Homebrew; the
   codes are in the [README](../../README.md#homebrew).
 - `Refusing to load formula ... from untrusted tap`: run the `brew trust` command it prints, only if you
-  trust that tap, then scan and generate again. `brew bundle dump` leaves such packages out without a
-  message, so the scan missed them too.
+  trust that tap. If the flake lists the formula, that is all: it happens when the formula is not
+  installed here yet, or was uninstalled, which also takes back the trust. If the flake does not list it,
+  scan and generate again: `brew bundle dump` leaves such packages out without a message, so the scan
+  missed them too.
 
 ## 4. Resolve `/etc` files
 
@@ -237,6 +239,7 @@ A stopped switch has already made the new generation the current one in the prof
 switch again before you restart the Mac: at start-up nix-darwin runs that generation's checks, and if
 they fail it skips its `/etc` and keyboard steps.
 
+- **It said `Refusing to load formula ... from untrusted tap`.** See the end of step 3.
 - **It listed `Would untap:` on a Mac that has switched.** Step 5 cannot fix it; see
   [Changing taps after the switch](#changing-taps-after-the-switch).
 - **It listed Homebrew packages.** `cleanup` is still `"check"`. If step 6 passed, set it to `"none"`
