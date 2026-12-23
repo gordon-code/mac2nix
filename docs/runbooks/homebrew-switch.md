@@ -146,7 +146,9 @@ the settings you need into the flake's configuration, then rename it the same wa
 For each package the check listed, either keep it in Homebrew or uninstall it.
 
 - To keep it, add it to `homebrew.brews` or `homebrew.casks` in `hosts/darwin/<host>/configuration.nix`,
-  not in the generated files (`generate` rewrites those). Build again.
+  not in the generated files (`generate` rewrites those). Build again. If the formula's line in
+  `brew bundle dump --file=-` says `link: true`, write it as `{ name = "node@22"; link = true; }`:
+  without `link`, the switch unlinks a formula that Homebrew does not link by default.
 - To uninstall it, do so right before the switch: the tool is missing until the switch succeeds. First
   look for the moved tools in the build result; if one is missing, the switch will not bring it:
 
@@ -169,13 +171,14 @@ For each package the check listed, either keep it in Homebrew or uninstall it.
   Configuration that names a Homebrew path stops working when its formula goes. Look for such paths:
 
   ```sh
-  grep -rnsE '/(opt/homebrew|usr/local)/(s?bin|opt|Cellar)/' hosts/darwin/<host>/shell.nix ~/.gitconfig ~/.config/git ~/Library/LaunchAgents
+  grep -rnsE '/(opt/homebrew|usr/local)/(s?bin|opt|Cellar)/|brew --prefix|HOMEBREW_PREFIX' hosts/darwin/<host>/shell.nix ~/.zshrc ~/.zprofile ~/.bash_profile ~/.bashrc ~/.gitconfig ~/.config/git ~/Library/LaunchAgents
   ```
 
-  Where a line names a formula you are about to uninstall, use the bare command name, or a path that
-  will exist after the switch. Fix `shell.nix` at its source (`~/.config/fish`), then scan and generate
+  Ignore the `brew shellenv` lines. Where a line names a formula you are about to uninstall, use the
+  bare command name. In a LaunchAgent, which does not read your shell's `PATH`, use the full path
+  `/etc/profiles/per-user/<user>/bin/<command>`; it exists after the switch. Fix `shell.nix` at its source (`~/.config/fish`), then scan and generate
   again: `generate` rewrites it. Gate 3 of the shell guide cannot show this, because the Homebrew copy
-  is still there. Editor settings and scripts can hold such paths too.
+  is still there. The search does not cover everything: look at editor settings and your own scripts too.
 
   A moved runtime does not bring what was installed into it. Before you uninstall:
 
@@ -272,8 +275,9 @@ they fail it skips its `/etc` and keyboard steps.
   `Library/Taps` that is still in the way) and switch again. Move it back only if the switch stopped
   before that line.
 - **It failed after `Homebrew bundle...`.** One formula, cask or App Store app that cannot be installed
-  stops the whole switch: home-manager has not run, so `home.packages` and the fish configuration are
-  missing, and `/run/current-system` is not updated. The usual cause is a package Homebrew has disabled
+  stops the rest of the switch. The moved tools are already in `/etc/profiles/per-user/$USER/bin`, but
+  home-manager has not run and `/run/current-system` is not updated. On a first switch it does not
+  exist yet, so `darwin-rebuild` is missing: use the first-time command of step 9 again. The usual cause is a package Homebrew has disabled
   (`brew info <name>` says so) or an app your Apple account does not own. Delete its line from
   `hosts/darwin/<host>/homebrew-packages.nix`, or from `configuration.nix` if you added it there, and
   switch again. The next `generate` brings the line back while the scanned Mac still has the package:

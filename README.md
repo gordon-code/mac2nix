@@ -80,8 +80,9 @@ fails. A formula is not moved when a service
 of it is registered, when a cask has the same name, when it is pinned, when it
 was installed with `--HEAD` or build options (these are kept), when its
 mapping is only a guess, when it needs an unfree licence or is a different
-program under the same name, or when you have more than one version of the same
-runtime, even if the other one stays in Homebrew for another reason.
+program under the same name, or when you installed more than one version of the
+same runtime, even if the other one stays in Homebrew for another reason. The
+scan does not see a version that Homebrew only installed as a dependency.
 
 Once a formula has moved to nixpkgs, you will uninstall it from Homebrew, and
 your next scan no longer contains it. `generate` therefore records the moved
