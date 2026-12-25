@@ -10,6 +10,7 @@ import re
 import stat
 import subprocess
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +18,7 @@ import yaml
 
 from mac2nix.generators import Mac2NixError
 from mac2nix.generators import scaffold as scaffold_module
+from mac2nix.generators._flake_blocks import rebuild_taps_block
 from mac2nix.generators.scaffold import (
     ScaffoldError,
     add_host,
@@ -550,3 +552,65 @@ class TestAddHostSops:
         rules = sops_config["creation_rules"]
         assert len(rules) == 1
         assert rules[0]["key_groups"] == [{"age": [fingerprint_a]}]
+
+
+# ---------------------------------------------------------------------------
+# add_host() after a taps block exists
+# ---------------------------------------------------------------------------
+
+
+class TestAddHostWithTapsBlock:
+    _TAPS: ClassVar[dict[str, str]] = {"acme/tools": "github:acme/homebrew-tools"}
+
+    def _add_host_a_with_taps(self, output_dir: Path) -> None:
+        init_framework(output_dir)
+        with _mocked_crypto("age1hosta-fingerprint"):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+        meta_path = output_dir / "hosts" / "darwin" / "hosta" / ".mac2nix-meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta["homebrew_taps"] = self._TAPS
+        meta_path.write_text(json.dumps(meta))
+        rebuild_taps_block(output_dir)
+
+    @staticmethod
+    def _taps_block(output_dir: Path) -> str:
+        text = (output_dir / "flake.nix").read_text()
+        return text[text.index("# MAC2NIX:TAPS:BEGIN") : text.index("# MAC2NIX:TAPS:END")]
+
+    def test_second_host_keeps_the_taps_block_and_both_hashes(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        output_dir = tmp_path / "repo"
+        self._add_host_a_with_taps(output_dir)
+        block_before = self._taps_block(output_dir)
+        taps_hash = json.loads((output_dir / ".mac2nix-state.json").read_text())["flake_taps_block_hash"]
+        assert "flake = false" in block_before
+
+        with (
+            _mocked_crypto("age1hostb-fingerprint"),
+            caplog.at_level(logging.WARNING, logger="mac2nix.generators"),
+        ):
+            add_host(output_dir, "hostb", "bob", confirm_backup=lambda _: True)
+
+        assert self._taps_block(output_dir) == block_before
+        state = json.loads((output_dir / ".mac2nix-state.json").read_text())
+        assert state["flake_taps_block_hash"] == taps_hash
+        assert "flake_hosts_block_hash" in state
+        assert "hostb" in (output_dir / "flake.nix").read_text()
+        assert not caplog.records
+
+    def test_state_file_from_before_the_taps_block_gets_the_taps_hash_too(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        self._add_host_a_with_taps(output_dir)
+        state_path = output_dir / ".mac2nix-state.json"
+        old = json.loads(state_path.read_text())
+        del old["flake_taps_block_hash"]
+        state_path.write_text(json.dumps(old))
+
+        with _mocked_crypto("age1hostb-fingerprint"):
+            add_host(output_dir, "hostb", "bob", confirm_backup=lambda _: True)
+        assert "flake_taps_block_hash" not in json.loads(state_path.read_text())
+
+        rebuild_taps_block(output_dir)
+
+        assert set(json.loads(state_path.read_text())) == {"flake_hosts_block_hash", "flake_taps_block_hash"}

@@ -18,6 +18,7 @@ from __future__ import annotations
 import getpass
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -25,6 +26,8 @@ import pytest
 
 from mac2nix.generators import generate_all
 from mac2nix.generators.scaffold import add_host, init_framework
+from mac2nix.mappings.brew_to_nixpkgs import BREW_TO_NIXPKGS, NIXPKGS_VERSIONED_ATTRS, REVIEWED_SAME_NAME
+from mac2nix.models.application import BrewCask, BrewFormula, BrewService, HomebrewState, MasApp
 from mac2nix.models.preferences import PreferencesDomain, PreferencesResult
 from mac2nix.models.services import ShellConfig
 from mac2nix.models.system import SystemConfig
@@ -303,3 +306,155 @@ def test_generated_shell_builds_and_the_built_fish_loads_it(tmp_path: Path) -> N
         "filed x",
         "WITHHELD=absent",
     ]
+
+
+# A real, public tap with one formula: a prebuilt GoReleaser binary, no bottle.
+OTEL_TAP = "equinix-labs/otel-cli"
+OTEL_FORMULA = f"{OTEL_TAP}/otel-cli"
+_OTEL_TAP_BREWFILE_NAME = "equinix-labs/homebrew-otel-cli"
+_MIGRATED_FORMULA = "jq"  # in REVIEWED_SAME_NAME, so it moves to home.packages
+_NO_CHECKSUM_CASK = "mac2nix-example-no-checksum"
+_APP_STORE_APP = ("Xcode", 497799835)
+_BREW_HOST_USER = getpass.getuser()
+
+
+def realistic_homebrew() -> HomebrewState:
+    """A scanned Homebrew installation that exercises every part of the homebrew generator.
+
+    One formula from a real tap, one that migrates, one with `link` set, one with a running
+    service, one installed with `--HEAD`, a cask with no checksum, one with a checksum and an App Store app.
+    """
+    return HomebrewState(
+        taps=["homebrew/core", OTEL_TAP],
+        tap_urls={},
+        formulae=[
+            BrewFormula(name=OTEL_FORMULA),
+            BrewFormula(name=_MIGRATED_FORMULA),
+            BrewFormula(name="zip", link=True),
+            BrewFormula(name="mosquitto"),
+            BrewFormula(name="neovim", args=["HEAD"]),
+        ],
+        casks=[
+            BrewCask(name="git-credential-manager", has_checksum=True),
+            BrewCask(name=_NO_CHECKSUM_CASK, has_checksum=False),
+        ],
+        mas_apps=[MasApp(name=_APP_STORE_APP[0], app_id=_APP_STORE_APP[1])],
+        services=[
+            BrewService(
+                name="mosquitto",
+                status="started",
+                user=_BREW_HOST_USER,
+                plist_path=Path("/Library/LaunchDaemons/homebrew.mxcl.mosquitto.plist"),
+            )
+        ],
+    )
+
+
+def _brew_lines(brewfile: str) -> list[str]:
+    return [line for line in brewfile.splitlines() if line and not line.startswith("#")]
+
+
+@pytest.fixture(scope="module")
+def locked_scaffold(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A scaffold with one registered host and a flake.lock, made once for the module's tests."""
+    root = tmp_path_factory.mktemp("locked-scaffold")
+    output_dir = root / "mac2nix-scaffold"
+    init_framework(output_dir)
+    with _redirect_age_keys(root / "age-keys"):
+        add_host(output_dir, _HOSTNAME, _BREW_HOST_USER, confirm_backup=lambda _fingerprint: True)
+    _nix(["flake", "lock"], output_dir)
+    return output_dir
+
+
+def test_all_three_domains_build_and_merge_for_real(locked_scaffold: Path, tmp_path: Path) -> None:
+    """Preferences, shell and Homebrew output compose in one system, and each part is in the merged config."""
+    assert _MIGRATED_FORMULA in REVIEWED_SAME_NAME
+    output_dir = tmp_path / "mac2nix-scaffold"
+    shutil.copytree(locked_scaffold, output_dir, symlinks=True)
+    bin_dir = tmp_path / "fish-bin"
+    bin_dir.mkdir()
+
+    state = _realistic_state(realistic_shell(str(bin_dir))).model_copy(update={"homebrew": realistic_homebrew()})
+    result = generate_all(state, output_dir, _HOSTNAME, {"preferences", "shell", "homebrew"})
+    assert result.ran == {"preferences", "shell", "homebrew"}
+    assert result.skipped == {}
+    assert result.homebrew_taps == {OTEL_TAP: "github:equinix-labs/homebrew-otel-cli"}
+    host_dir = output_dir / "hosts" / "darwin" / _HOSTNAME
+    assert (host_dir / "packages.nix").is_file()
+
+    # a second lock adds only the tap's input to the lock the fixture made
+    _nix(["flake", "lock"], output_dir)
+    config = f".#darwinConfigurations.{_HOSTNAME}.config"
+
+    brewfile = _nix(["eval", "--raw", f"{config}.homebrew.brewfile"], output_dir)
+    lines = _brew_lines(brewfile)
+
+    def has_line(prefix: str) -> bool:
+        return any(line == prefix or line.startswith(f"{prefix},") for line in lines)
+
+    assert has_line(f'tap "{_OTEL_TAP_BREWFILE_NAME}"'), brewfile
+    assert has_line(f'brew "{OTEL_FORMULA}"'), brewfile
+    assert has_line('brew "zip", link: true'), brewfile
+    assert has_line('brew "mosquitto", restart_service: :changed'), brewfile
+    assert has_line('brew "neovim", args: ["HEAD"]'), brewfile
+    assert has_line('cask "git-credential-manager"'), brewfile
+    assert has_line(f'cask "{_NO_CHECKSUM_CASK}", args: {{ require_sha: false }}'), brewfile
+    assert has_line("cask_args require_sha: true"), brewfile
+    assert has_line(f'mas "{_APP_STORE_APP[0]}", id: {_APP_STORE_APP[1]}'), brewfile
+    assert not has_line(f'brew "{_MIGRATED_FORMULA}"'), brewfile  # it moved to home.packages
+    assert not any("require_sha: false" in line and "git-credential-manager" in line for line in lines), brewfile
+
+    assert json.loads(_nix(["eval", "--json", f"{config}.homebrew.onActivation.cleanup"], output_dir)) == "check"
+    assert json.loads(_nix(["eval", "--json", f"{config}.homebrew.caskArgs.require_sha"], output_dir)) is True
+    taps = json.loads(
+        _nix(["eval", "--json", f"{config}.nix-homebrew.taps", "--apply", "builtins.attrNames"], output_dir)
+    )
+    assert {"homebrew/homebrew-core", "homebrew/homebrew-cask", _OTEL_TAP_BREWFILE_NAME} <= set(taps), taps
+
+    home = f"{config}.home-manager.users.{_BREW_HOST_USER}.home.packages"
+    packages = json.loads(_nix(["eval", "--json", home, "--apply", "map (p: p.name)"], output_dir))
+    assert any(name.startswith(f"{_MIGRATED_FORMULA}-") for name in packages), packages
+    assert "hm-session-vars.sh" in packages, packages  # home-manager's own entry survived next to the generated list
+
+    # preferences and shell are still part of the same system
+    assert json.loads(_nix(["eval", "--json", f"{config}.system.defaults.dock.tilesize"], output_dir)) == 48
+    etc_has_loader = _nix(
+        ["eval", "--json", f"{config}.environment.etc", "--apply", 'etc: etc ? "fish/mac2nix.fish"'], output_dir
+    )
+    assert json.loads(etc_has_loader) is True
+
+    system_path = Path(
+        _nix(
+            ["build", f".#darwinConfigurations.{_HOSTNAME}.system", "--no-link", "--print-out-paths"], output_dir
+        ).strip()
+    )
+    assert (system_path / "etc" / "profiles" / "per-user" / _BREW_HOST_USER / "bin" / _MIGRATED_FORMULA).exists()
+
+
+def _nixpkgs_attribute_names() -> list[str]:
+    """Every attribute the generator can put in `home.packages`: table entries, versioned ones, reviewed names."""
+    table = {entry.attr_name for entry in BREW_TO_NIXPKGS.values() if entry is not None and entry.blocked is None}
+    return sorted(table | NIXPKGS_VERSIONED_ATTRS | REVIEWED_SAME_NAME)
+
+
+def test_every_migratable_attribute_evaluates_on_the_locked_nixpkgs(locked_scaffold: Path) -> None:
+    """Each attribute the generator can emit resolves to a derivation with nixpkgs' default config.
+
+    Unfree, broken, removed and missing attributes all show up here, not in a user's build.
+    """
+    names = _nixpkgs_attribute_names()
+    expression = f"""
+      let
+        flake = builtins.getFlake "path:{locked_scaffold}";
+        pkgs = import flake.inputs.nixpkgs {{ system = "aarch64-darwin"; }};
+        inherit (pkgs) lib;
+        evaluates = name:
+          let path = lib.splitString "." name;
+          in lib.hasAttrByPath path pkgs && (builtins.tryEval (lib.getAttrFromPath path pkgs).drvPath).success;
+      in builtins.filter (name: !(evaluates name)) (builtins.fromJSON {json.dumps(json.dumps(names))})
+    """
+    failing = json.loads(_nix(["eval", "--impure", "--json", "--expr", expression], locked_scaffold))
+    assert len(names) > 100  # the lists were read, not an empty set
+    assert failing == [], (
+        f"these {len(failing)} of {len(names)} attributes do not evaluate on the locked nixpkgs: {failing}"
+    )

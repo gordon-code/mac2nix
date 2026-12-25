@@ -25,10 +25,11 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any
 
+from mac2nix._brew_taps import base_name
 from mac2nix.mappings import app_to_package
 from mac2nix.mappings.app_config_registry import get_app_config
 from mac2nix.mappings.app_to_hm import get_hm_module
-from mac2nix.mappings.brew_to_nixpkgs import get_nixpkgs_equivalent, is_unnecessary_in_nix
+from mac2nix.mappings.brew_to_nixpkgs import NixpkgsEquivalent, get_nixpkgs_equivalent, is_unnecessary_in_nix
 from mac2nix.mappings.defaults_to_nix import get_nix_option
 from mac2nix.mappings.dotfile_to_hm import get_hm_program
 from mac2nix.mappings.ephemeral_filter import is_ephemeral
@@ -43,7 +44,7 @@ from mac2nix.mappings.non_defaults_to_nix import (
     get_shell_program,
     is_launchd_key_droppable,
 )
-from mac2nix.models.application import BrewFormula, InstalledApp
+from mac2nix.models.application import BrewFormula, BrewService, HomebrewState, InstalledApp
 from mac2nix.models.files import DotfileEntry, FontEntry
 from mac2nix.models.preferences import PreferencesDomain, PreferenceValue
 from mac2nix.models.services import LaunchAgentEntry, LaunchAgentSource, ShellConfig
@@ -408,8 +409,50 @@ def classify_dotfile(entry: DotfileEntry) -> ClassificationResult:
     )
 
 
-def classify_brew_formula(formula: BrewFormula) -> ClassificationResult:
-    """Classify a scanned Homebrew formula by its nixpkgs equivalent."""
+_LAUNCHD_PLIST_DIRS = frozenset({"LaunchAgents", "LaunchDaemons"})
+
+
+def _service_is_active(service: BrewService) -> bool:
+    """Whether launchd would run the service: brew loaded it, or its plist sits in a launchd directory.
+
+    Status "none" means brew has not loaded the service, but a plist linked
+    into a LaunchAgents/LaunchDaemons directory still starts at login or boot.
+    """
+    if service.status != "none":
+        return True
+    return service.plist_path is not None and service.plist_path.parent.name in _LAUNCHD_PLIST_DIRS
+
+
+def _brew_exclude_reason(
+    formula: BrewFormula, equivalent: NixpkgsEquivalent, homebrew_state: HomebrewState
+) -> str | None:
+    """The first reason *formula* must stay in Homebrew, or None if it may move to Nix."""
+    base = base_name(formula.name)
+    if any(base_name(s.name) == base and _service_is_active(s) for s in homebrew_state.services):
+        return "active_launchd_service"
+    if any(base_name(c.name) == base for c in homebrew_state.casks):
+        return "cask_pairing"
+    if formula.pinned:
+        return "pinned"
+    if formula.args:
+        return "build_options"
+    return equivalent.blocked
+
+
+def classify_brew_formula(formula: BrewFormula, homebrew_state: HomebrewState | None = None) -> ClassificationResult:
+    """Classify a scanned Homebrew formula by its nixpkgs equivalent.
+
+    A formula with a nixpkgs equivalent is always Tier 1 and its metadata
+    carries the mapping `confidence`. When the formula should stay in
+    Homebrew, metadata also has `exclude_auto_migrate` and the first matching
+    `exclude_reason`. A running service or a same-named cask is found only
+    through *homebrew_state*; a pin, build options or a blocked mapping are
+    found without it.
+    Whether to move the formula is the caller's decision.
+    """
+    if homebrew_state is None:
+        homebrew_state = HomebrewState()
+
     if is_unnecessary_in_nix(formula.name):
         return ClassificationResult(
             tier=ClassificationTier.MANUAL_REPORT,
@@ -425,9 +468,17 @@ def classify_brew_formula(formula: BrewFormula) -> ClassificationResult:
             metadata={"formula": formula.name},
         )
 
-    metadata: dict[str, Any] = {"formula": formula.name, "nixpkgs_attr": equivalent.attr_name}
+    metadata: dict[str, Any] = {
+        "formula": formula.name,
+        "nixpkgs_attr": equivalent.attr_name,
+        "confidence": equivalent.confidence.name,
+    }
     if equivalent.note:
         metadata["note"] = equivalent.note
+    exclude_reason = _brew_exclude_reason(formula, equivalent, homebrew_state)
+    if exclude_reason is not None:
+        metadata["exclude_auto_migrate"] = True
+        metadata["exclude_reason"] = exclude_reason
     hm_info = get_hm_module(formula.name)
     if hm_info is not None:
         metadata["hm_module_available"] = hm_info.module_path

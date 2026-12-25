@@ -39,8 +39,10 @@ test-integration: pull-base-vm
 test-vm: pull-base-vm
 	uv run pytest -m nix_vm --tb=long
 
+# The nix-marked tests skip without nix-instantiate, so a job that has no Nix skips them in `make test`;
+# this target runs them, and the build tests, where Nix is installed.
 test-nix:
-	uv run pytest -m nix_build --tb=long
+	uv run pytest -m "nix or nix_build" --tb=long
 
 # CI-only — skips unless GITHUB_ACTIONS=true (see the test module's own docstring).
 # Never invoke this on a real machine; it applies a genuine nix-darwin switch.

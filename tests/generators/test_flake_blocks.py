@@ -1,0 +1,323 @@
+"""Tests for mac2nix.generators._flake_blocks: the taps block rebuilt from every host's sidecar."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import shutil
+import stat
+import subprocess
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from mac2nix._brew_taps import tap_input_name
+from mac2nix.generators import _flake_blocks
+from mac2nix.generators._flake_blocks import META_FILENAME, TAPS_META_KEY, has_taps_markers, rebuild_taps_block
+from mac2nix.generators.scaffold import init_framework
+
+_BEGIN = "# MAC2NIX:TAPS:BEGIN"
+_END = "# MAC2NIX:TAPS:END"
+_HASH_KEY = "flake_taps_block_hash"
+
+_DEFAULT_REF = "github:acme/homebrew-tools"
+_OTHER_REF = "git+https://git.example.com/acme/tools"
+
+
+@pytest.fixture
+def output_dir(tmp_path: Path) -> Path:
+    path = tmp_path / "repo"
+    init_framework(path)
+    return path
+
+
+def _write_sidecar(output_dir: Path, host: str, content: Any) -> Path:
+    path = output_dir / "hosts" / "darwin" / host / META_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content if isinstance(content, str) else json.dumps(content))
+    return path
+
+
+def _taps_of(host: str, taps: dict[str, str]) -> dict[str, Any]:
+    return {"hostname": host, TAPS_META_KEY: taps}
+
+
+def _block(output_dir: Path) -> str:
+    text = (output_dir / "flake.nix").read_text()
+    return text[text.index(_BEGIN) : text.index(_END)]
+
+
+def _snapshot(output_dir: Path) -> tuple[bytes, bytes | None]:
+    state = output_dir / ".mac2nix-state.json"
+    return (output_dir / "flake.nix").read_bytes(), state.read_bytes() if state.exists() else None
+
+
+def _needs_nix() -> None:
+    if shutil.which("nix") is None:
+        pytest.skip("nix not on PATH")
+
+
+def _nix_eval(expr: str) -> Any:
+    result = subprocess.run(  # noqa: S603
+        ["nix", "--extra-experimental-features", "nix-command flakes", "eval", "--json", "--impure", "--expr", expr],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+class TestScaffoldTemplate:
+    def test_fresh_flake_has_one_blank_taps_block(self, output_dir: Path) -> None:
+        text = (output_dir / "flake.nix").read_text()
+        assert has_taps_markers(text)
+        assert text.count(_BEGIN) == 1
+        assert text.count(_END) == 1
+        assert [line.strip() for line in _block(output_dir).splitlines()[1:]] == [""]
+
+    def test_has_taps_markers_needs_both(self) -> None:
+        assert has_taps_markers(f"{_BEGIN}\n{_END}\n")
+        assert not has_taps_markers(f"{_BEGIN}\n")
+        assert not has_taps_markers("")
+
+
+class TestRebuildTapsBlock:
+    def test_two_hosts_with_different_refs_keep_both_inputs(self, output_dir: Path) -> None:
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        _write_sidecar(
+            output_dir,
+            "hostb",
+            _taps_of("hostb", {"acme/tools": _OTHER_REF, "acme/extra": "github:acme/homebrew-extra"}),
+        )
+
+        rebuild_taps_block(output_dir)
+
+        block = _block(output_dir)
+        name_a = tap_input_name("acme/tools", _DEFAULT_REF)
+        name_b = tap_input_name("acme/tools", _OTHER_REF)
+        assert name_a != name_b
+        assert f'    {name_a} = {{ url = "{_DEFAULT_REF}"; flake = false; }};\n' in block
+        assert f'    {name_b} = {{ url = "{_OTHER_REF}"; flake = false; }};\n' in block
+        assert block.count("flake = false") == 3
+        lines = [line.split()[0] for line in block.splitlines() if "flake = false" in line]
+        assert lines == sorted(lines)
+
+    def test_tap_leaves_the_block_when_no_host_lists_it(self, output_dir: Path) -> None:
+        _write_sidecar(
+            output_dir,
+            "hosta",
+            _taps_of("hosta", {"acme/tools": _DEFAULT_REF, "acme/extra": "github:acme/homebrew-extra"}),
+        )
+        rebuild_taps_block(output_dir)
+        assert _block(output_dir).count("flake = false") == 2
+
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        rebuild_taps_block(output_dir)
+
+        block = _block(output_dir)
+        assert block.count("flake = false") == 1
+        assert "homebrew-extra" not in block
+
+    def test_sidecar_without_the_key_adds_nothing(self, output_dir: Path) -> None:
+        _write_sidecar(output_dir, "hosta", {"hostname": "hosta"})
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
+        rebuild_taps_block(output_dir)
+
+        assert "flake = false" not in _block(output_dir)
+
+    def test_no_hosts_at_all_leaves_an_empty_block(self, output_dir: Path) -> None:
+        rebuild_taps_block(output_dir)
+
+        assert "flake = false" not in _block(output_dir)
+        assert _HASH_KEY in json.loads((output_dir / ".mac2nix-state.json").read_text())
+
+    def test_content_outside_the_block_is_untouched(self, output_dir: Path) -> None:
+        before = (output_dir / "flake.nix").read_text()
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        rebuild_taps_block(output_dir)
+        after = (output_dir / "flake.nix").read_text()
+
+        assert after[: after.index(_BEGIN)] == before[: before.index(_BEGIN)]
+        assert after[after.index(_END) :] == before[before.index(_END) :]
+        assert f"{_BEGIN} -- generated by" in after
+
+    @pytest.mark.nix
+    def test_flake_with_a_taps_block_parses_and_pins_exactly_the_ref(self, output_dir: Path) -> None:
+        _needs_nix()
+        refs = {
+            "acme/tools": _DEFAULT_REF,
+            "acme/other": _OTHER_REF,
+            "acme/ssh": "git+ssh://git@git.example.com:2222/acme/ssh",
+            "acme/port": "git+https://git.example.com:8443/acme/port.git",
+        }
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", refs))
+        rebuild_taps_block(output_dir)
+
+        inputs = _nix_eval(f"(import {json.dumps(str(output_dir / 'flake.nix'))}).inputs")
+        for tap, ref in refs.items():
+            assert inputs[tap_input_name(tap, ref)] == {"url": ref, "flake": False}
+            parsed = _nix_eval(f"builtins.parseFlakeRef {json.dumps(ref)}")
+            assert not {"ref", "rev", "dir"} & parsed.keys()
+
+
+class TestRebuildTapsBlockRefusals:
+    @pytest.mark.parametrize(
+        ("sidecar", "forbidden"),
+        [
+            ('{"homebrew_taps": ', None),  # truncated JSON
+            ("not json at all sekret-text", "sekret-text"),
+            ([], None),
+            ({TAPS_META_KEY: ["acme/tools"]}, None),
+            ({TAPS_META_KEY: "sekret-text"}, "sekret-text"),
+            ({TAPS_META_KEY: {"acme/tools": None}}, None),
+            ({TAPS_META_KEY: {"acme/tools": ["github:acme/homebrew-tools"]}}, None),
+            ({TAPS_META_KEY: {"acme/tools": "path:/zzz-ref"}}, "zzz-ref"),
+            ({TAPS_META_KEY: {"acme/tools": "git+file:///zzz-ref"}}, "zzz-ref"),
+            ({TAPS_META_KEY: {"acme/tools": "git+https://sekret:pw@git.example.com/zzz-ref/x"}}, "sekret"),
+            ({TAPS_META_KEY: {"acme/tools": "http://git.example.com/zzz-ref/x"}}, "zzz-ref"),
+            ({TAPS_META_KEY: {"acme/tools": "github:zzz-ref/x/evil"}}, "zzz-ref"),
+            ({TAPS_META_KEY: {"acme/tools": "github:zzz-ref/x?dir=y"}}, "zzz-ref"),
+            ({TAPS_META_KEY: {"acme/tools": "git+https://git.example.com/zzz-ref/x\n"}}, "zzz-ref"),
+            ({TAPS_META_KEY: {"homebrew/services": "github:zzz-ref/x"}}, "zzz-ref"),
+            ({TAPS_META_KEY: {"Acme/Tools": _DEFAULT_REF}}, None),
+            ({TAPS_META_KEY: {'acme/to"ols': _DEFAULT_REF}}, None),
+            ({TAPS_META_KEY: {"acme/homebrew-tools": _DEFAULT_REF}}, None),
+            ({TAPS_META_KEY: {"\N{KELVIN SIGN}/b": "github:k/homebrew-b"}}, None),
+        ],
+    )
+    def test_bad_sidecar_raises_and_changes_nothing(
+        self, output_dir: Path, sidecar: Any, forbidden: str | None
+    ) -> None:
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/good": "github:acme/homebrew-good"}))
+        rebuild_taps_block(output_dir)
+        _write_sidecar(output_dir, "hostb", sidecar)
+        before = _snapshot(output_dir)
+
+        with pytest.raises(ValueError, match="hostb") as excinfo:
+            rebuild_taps_block(output_dir)
+
+        assert _snapshot(output_dir) == before
+        if forbidden is not None:
+            assert forbidden not in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "mutate",
+        [
+            lambda t: t.replace(f"    {_BEGIN}", "    # unrelated").replace(_BEGIN, "# unrelated"),
+            lambda t: t.replace(_END, "# unrelated"),
+            lambda t: t.replace(_BEGIN, f"{_BEGIN}\n    {_BEGIN}", 1),
+            lambda t: t.replace(_END, f"{_END}\n    {_END}", 1),
+            lambda t: t.replace(_BEGIN, "@@B@@").replace(_END, _BEGIN).replace("@@B@@", _END),
+        ],
+        ids=["no-begin", "no-end", "two-begin", "two-end", "swapped"],
+    )
+    def test_marker_fault_raises_and_changes_nothing(self, output_dir: Path, mutate: Any) -> None:
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        rebuild_taps_block(output_dir)
+        flake = output_dir / "flake.nix"
+        flake.write_text(mutate(flake.read_text()))
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/other": "github:acme/homebrew-other"}))
+        before = _snapshot(output_dir)
+
+        with pytest.raises(ValueError, match="MAC2NIX:TAPS"):
+            rebuild_taps_block(output_dir)
+
+        assert _snapshot(output_dir) == before
+
+
+class TestHandEditWarning:
+    @staticmethod
+    def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [r.message for r in caplog.records if "MAC2NIX:TAPS" in r.message]
+
+    def test_normal_second_run_does_not_warn(self, output_dir: Path, caplog: pytest.LogCaptureFixture) -> None:
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        with caplog.at_level(logging.WARNING, logger="mac2nix.generators._flake_blocks"):
+            rebuild_taps_block(output_dir)
+            rebuild_taps_block(output_dir)
+            _write_sidecar(output_dir, "hosta", _taps_of("hosta", {}))
+            rebuild_taps_block(output_dir)
+
+        assert self._warnings(caplog) == []
+
+    def test_hand_edit_warns_and_is_overwritten(self, output_dir: Path, caplog: pytest.LogCaptureFixture) -> None:
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        rebuild_taps_block(output_dir)
+        flake = output_dir / "flake.nix"
+        flake.write_text(flake.read_text().replace(_END, f'  extra.url = "github:x/y";\n    {_END}'))
+
+        with caplog.at_level(logging.WARNING, logger="mac2nix.generators._flake_blocks"):
+            rebuild_taps_block(output_dir)
+
+        assert len(self._warnings(caplog)) == 1
+        assert "extra.url" not in flake.read_text()
+
+    def test_non_blank_block_without_a_stored_hash_warns(
+        self, output_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        flake = output_dir / "flake.nix"
+        flake.write_text(flake.read_text().replace(_END, f'  extra.url = "github:x/y";\n    {_END}'))
+        assert not (output_dir / ".mac2nix-state.json").exists()
+
+        with caplog.at_level(logging.WARNING, logger="mac2nix.generators._flake_blocks"):
+            rebuild_taps_block(output_dir)
+
+        assert len(self._warnings(caplog)) == 1
+
+    def test_blank_block_without_a_stored_hash_does_not_warn(
+        self, output_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="mac2nix.generators._flake_blocks"):
+            rebuild_taps_block(output_dir)
+
+        assert self._warnings(caplog) == []
+
+    def test_state_file_with_only_the_hosts_hash_keeps_it(
+        self, output_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        state_path = output_dir / ".mac2nix-state.json"
+        state_path.write_text(json.dumps({"flake_hosts_block_hash": "abc123"}))
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+
+        with caplog.at_level(logging.WARNING, logger="mac2nix.generators._flake_blocks"):
+            rebuild_taps_block(output_dir)
+
+        state = json.loads(state_path.read_text())
+        assert state["flake_hosts_block_hash"] == "abc123"
+        assert state[_HASH_KEY] == hashlib.sha256(_inner(output_dir).encode()).hexdigest()
+        assert self._warnings(caplog) == []
+
+
+def _inner(output_dir: Path) -> str:
+    block = _block(output_dir)
+    return block[block.index("\n") + 1 :]
+
+
+class TestWriteFailure:
+    def test_failed_write_leaves_flake_nix_and_no_temp_file(self, output_dir: Path) -> None:
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        before = _snapshot(output_dir)
+        files_before = sorted(p.name for p in output_dir.iterdir())
+
+        with (
+            patch.object(_flake_blocks.shutil, "copymode", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            rebuild_taps_block(output_dir)
+
+        assert _snapshot(output_dir) == before
+        assert sorted(p.name for p in output_dir.iterdir()) == files_before
+
+    def test_file_mode_is_kept(self, output_dir: Path) -> None:
+        flake = output_dir / "flake.nix"
+        flake.chmod(0o640)
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+
+        rebuild_taps_block(output_dir)
+
+        assert stat.S_IMODE(flake.stat().st_mode) == 0o640
+        assert "flake = false" in flake.read_text()

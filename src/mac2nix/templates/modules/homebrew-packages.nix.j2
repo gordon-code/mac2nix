@@ -1,0 +1,37 @@
+{ inputs, ... }:
+
+{
+  # Plain assignments, not lib.mkDefault: a default-priority list is discarded
+  # as soon as another module defines the same option.
+<% for tap in tap_inputs %>
+  nix-homebrew.taps.<< tap.key|nix_str >> = inputs.<< tap.input|nix_str >>;
+<% endfor %>
+<% for name in unpinned_taps %>
+  # tap << name|nix_comment >> is not pinned: the scan gives no usable remote for it; it and its packages are not listed here
+<% endfor %>
+<% if brews %>
+
+  homebrew.brews = [
+<% for brew in brews %>
+    << brew|nix_value >>
+<% endfor %>
+  ];
+<% endif %>
+<% if casks %>
+
+  homebrew.casks = [
+<% for cask in casks %>
+    << cask.value|nix_value >><% if cask.comment %> # << cask.comment|nix_comment >><% endif %>
+
+<% endfor %>
+  ];
+<% endif %>
+<% if mas_apps %>
+
+  homebrew.masApps = {
+<% for name, app_id in mas_apps %>
+    << name|nix_str >> = << app_id >>;
+<% endfor %>
+  };
+<% endif %>
+}

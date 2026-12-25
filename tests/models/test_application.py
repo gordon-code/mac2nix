@@ -1,6 +1,9 @@
 """Tests for application and homebrew models."""
 
+import json
 from pathlib import Path
+
+import pytest
 
 from mac2nix.models import (
     AppSource,
@@ -89,3 +92,54 @@ class TestHomebrewState:
         assert restored.formulae[0].version == "2.47.0"
         assert restored.casks[0].name == "firefox"
         assert restored.mas_apps[0].app_id == 497799835
+
+
+class TestTapUrls:
+    def test_default_is_empty_and_not_set(self):
+        state = HomebrewState()
+        assert state.tap_urls == {}
+        assert "tap_urls" not in state.model_fields_set
+
+    def test_roundtrip_keeps_every_state_and_marks_the_field_set(self):
+        original = HomebrewState(
+            taps=["acme/tools", "acme/local", "acme/unchecked", "acme/default"],
+            tap_urls={"acme/tools": "https://git.example.com/acme/tools", "acme/local": "", "acme/unchecked": None},
+        )
+        restored = HomebrewState.model_validate_json(original.model_dump_json())
+
+        assert restored.tap_urls == {
+            "acme/tools": "https://git.example.com/acme/tools",
+            "acme/local": "",
+            "acme/unchecked": None,
+        }
+        assert "acme/local" in restored.tap_urls
+        assert "acme/default" not in restored.tap_urls
+        assert "tap_urls" in restored.model_fields_set
+
+    def test_empty_captured_value_survives_a_roundtrip(self):
+        restored = HomebrewState.model_validate_json(HomebrewState(tap_urls={}).model_dump_json())
+        assert "tap_urls" in restored.model_fields_set
+
+    def test_scan_from_before_the_field_existed_does_not_have_it_set(self):
+        dumped = json.loads(HomebrewState(taps=["homebrew/core"]).model_dump_json())
+        del dumped["tap_urls"]
+        restored = HomebrewState.model_validate_json(json.dumps(dumped))
+
+        assert restored.tap_urls == {}
+        assert "tap_urls" not in restored.model_fields_set
+
+
+class TestBrewOptionFields:
+    @pytest.mark.parametrize("link", [True, False, None])
+    def test_formula_link_roundtrip(self, link):
+        restored = BrewFormula.model_validate_json(BrewFormula(name="widget", link=link).model_dump_json())
+        assert restored.link is link
+
+    @pytest.mark.parametrize("has_checksum", [True, False, None])
+    def test_cask_has_checksum_roundtrip(self, has_checksum):
+        restored = BrewCask.model_validate_json(BrewCask(name="widget", has_checksum=has_checksum).model_dump_json())
+        assert restored.has_checksum is has_checksum
+
+    def test_defaults_are_unknown(self):
+        assert BrewFormula(name="widget").link is None
+        assert BrewCask(name="widget").has_checksum is None

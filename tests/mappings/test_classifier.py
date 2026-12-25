@@ -22,7 +22,14 @@ from mac2nix.mappings.classifier import (
     classify_wallpaper,
 )
 from mac2nix.mappings.defaults_to_nix import get_nix_option
-from mac2nix.models.application import AppSource, BrewFormula, InstalledApp
+from mac2nix.models.application import (
+    AppSource,
+    BrewCask,
+    BrewFormula,
+    BrewService,
+    HomebrewState,
+    InstalledApp,
+)
 from mac2nix.models.files import DotfileEntry, DotfileManager, FontEntry, FontSource
 from mac2nix.models.preferences import PreferencesDomain
 from mac2nix.models.services import LaunchAgentEntry, LaunchAgentSource, ShellConfig, ShellFramework
@@ -464,10 +471,107 @@ class TestClassifyBrewFormula:
         )
 
     def test_formula_without_note_has_no_note_key(self) -> None:
-        formula = BrewFormula(name="node")
+        formula = BrewFormula(name="kubernetes-cli")
         result = classify_brew_formula(formula)
         assert result.metadata is not None
         assert "note" not in result.metadata
+
+
+def _service(name: str, status: str, plist_path: Path | None = None) -> BrewService:
+    return BrewService(name=name, status=status, plist_path=plist_path)
+
+
+class TestClassifyBrewFormulaExclusion:
+    def test_metadata_carries_confidence(self) -> None:
+        result = classify_brew_formula(BrewFormula(name="ripgrep"))
+        assert result.metadata is not None
+        assert result.metadata["confidence"] == "OVERRIDE"
+
+    def test_nothing_excluded_leaves_both_keys_absent(self) -> None:
+        state = HomebrewState(services=[_service("other", "started")], casks=[BrewCask(name="other-cask")], formulae=[])
+        result = classify_brew_formula(BrewFormula(name="ripgrep"), state)
+        assert result.metadata is not None
+        assert "exclude_auto_migrate" not in result.metadata
+        assert "exclude_reason" not in result.metadata
+
+    @pytest.mark.parametrize("status", ["started", "stopped", "scheduled", "error", "unknown", "other"])
+    def test_service_with_any_status_but_none_is_active(self, status: str) -> None:
+        state = HomebrewState(services=[_service("ripgrep", status)])
+        result = classify_brew_formula(BrewFormula(name="ripgrep"), state)
+        assert result.metadata is not None
+        assert result.metadata["exclude_auto_migrate"] is True
+        assert result.metadata["exclude_reason"] == "active_launchd_service"
+
+    @pytest.mark.parametrize(
+        ("plist_path", "active"),
+        [
+            (Path("/Users/u/Library/LaunchAgents/homebrew.mxcl.ripgrep.plist"), True),
+            (Path("/Library/LaunchDaemons/homebrew.mxcl.ripgrep.plist"), True),
+            (Path("/opt/homebrew/opt/ripgrep/homebrew.mxcl.ripgrep.plist"), False),
+            (None, False),
+        ],
+    )
+    def test_status_none_is_active_only_with_a_launchd_directory_plist(
+        self, plist_path: Path | None, active: bool
+    ) -> None:
+        state = HomebrewState(services=[_service("ripgrep", "none", plist_path)])
+        result = classify_brew_formula(BrewFormula(name="ripgrep"), state)
+        assert result.metadata is not None
+        assert result.metadata.get("exclude_reason") == ("active_launchd_service" if active else None)
+
+    @pytest.mark.parametrize(
+        ("formula", "service"),
+        [("oven-sh/bun/bun", "bun"), ("bun", "oven-sh/bun/bun"), ("a/b/bun", "c/d/bun")],
+    )
+    def test_service_matches_across_tap_qualified_names(self, formula: str, service: str) -> None:
+        state = HomebrewState(services=[_service(service, "started")])
+        result = classify_brew_formula(BrewFormula(name=formula), state)
+        assert result.metadata is not None
+        assert result.metadata["exclude_reason"] == "active_launchd_service"
+
+    @pytest.mark.parametrize(
+        ("formula", "cask"),
+        [("ripgrep", "ripgrep"), ("some/tap/ripgrep", "ripgrep"), ("ripgrep", "some/tap/ripgrep")],
+    )
+    def test_cask_matches_across_tap_qualified_names(self, formula: str, cask: str) -> None:
+        state = HomebrewState(casks=[BrewCask(name=cask)])
+        result = classify_brew_formula(BrewFormula(name=formula), state)
+        assert result.metadata is not None
+        assert result.metadata["exclude_reason"] == "cask_pairing"
+
+    @pytest.mark.parametrize(
+        ("pinned", "cask", "service", "reason"),
+        [
+            (True, True, True, "active_launchd_service"),
+            (True, True, False, "cask_pairing"),
+            (True, False, False, "pinned"),
+            (False, False, False, "unfree"),
+        ],
+    )
+    def test_precedence(self, *, pinned: bool, cask: bool, service: bool, reason: str) -> None:
+        """terraform is blocked as unfree, so each case adds a higher-priority reason on top."""
+        state = HomebrewState(
+            casks=[BrewCask(name="terraform")] if cask else [],
+            services=[_service("terraform", "started")] if service else [],
+        )
+        result = classify_brew_formula(BrewFormula(name="terraform", pinned=pinned), state)
+        assert result.metadata is not None
+        assert result.metadata["exclude_reason"] == reason
+
+    @pytest.mark.parametrize(
+        ("formula", "reason"),
+        [(BrewFormula(name="ripgrep", pinned=True), "pinned"), (BrewFormula(name="terraform"), "unfree")],
+    )
+    def test_pinned_and_blocked_are_found_without_a_state(self, formula: BrewFormula, reason: str) -> None:
+        result = classify_brew_formula(formula)
+        assert result.metadata is not None
+        assert result.metadata["exclude_auto_migrate"] is True
+        assert result.metadata["exclude_reason"] == reason
+
+    def test_excluded_formula_stays_native(self) -> None:
+        result = classify_brew_formula(BrewFormula(name="terraform", pinned=True))
+        assert result.tier == ClassificationTier.NATIVE
+        assert result.nix_path == "pkgs.terraform"
 
 
 class TestClassifyFont:

@@ -22,7 +22,8 @@ from rich.table import Table
 from rich.text import Text
 
 from mac2nix import onepassword
-from mac2nix.generators import generate_all
+from mac2nix.generators import MIGRATED_META_KEY, RUNBOOK, GenerateResult, generate_all
+from mac2nix.generators._flake_blocks import META_FILENAME, TAPS_META_KEY
 from mac2nix.generators.scaffold import add_host, age_key_path, has_hosts_sentinels, init_framework
 from mac2nix.models.system_state import SystemState
 from mac2nix.orchestrator import run_scan
@@ -386,16 +387,132 @@ def add_host_cmd(output_dir: Path, hostname: str, username: str, system: str, op
     )
 
 
+_SAFE_LOCATION = re.compile(r"[A-Za-z0-9_./-]{1,100}")
+
+
 def _scan_file_problem(exc: Exception) -> str:
-    """Why a scan file could not be loaded, without the rejected values: a scan can hold secrets."""
+    """Why a scan file could not be loaded, without the rejected values: a scan can hold secrets.
+
+    A key of the scan (a tap name, say) is part of an error's location and is data too, so
+    only a short plain word or path is shown as it is.
+    """
     if isinstance(exc, ValidationError):
         errors = exc.errors(include_url=False, include_context=False, include_input=False)
-        return "; ".join(f"{'.'.join(map(str, error['loc'])) or 'file'}: {error['msg']}" for error in errors)
+        return "; ".join(f"{_location(error['loc'])}: {error['msg']}" for error in errors)
     return str(exc)
 
 
+def _location(loc: tuple[int | str, ...]) -> str:
+    shown = (part if isinstance(part, int) or _SAFE_LOCATION.fullmatch(part) else "[key]" for part in loc)
+    return ".".join(map(str, shown)) or "file"
+
+
 # One entry per domain generator.
-_ALLOWED_DOMAINS = ("preferences", "shell")
+_ALLOWED_DOMAINS = ("preferences", "shell", "homebrew")
+
+# An uncommented `cleanup = "zap";` (or `homebrew.onActivation.cleanup = "zap";`) line.
+_CLEANUP_ZAP = re.compile(r'^[ \t]*(?:[\w.]*\.)?cleanup[ \t]*=[ \t]*"zap"[ \t]*;', re.MULTILINE)
+
+
+def _sets_cleanup_zap(output_dir: Path) -> bool:
+    """Whether the framework's modules/darwin/homebrew.nix still sets cleanup = "zap" (an unreadable file does not)."""
+    try:
+        text = (output_dir / "modules" / "darwin" / "homebrew.nix").read_text()
+    except (OSError, ValueError):
+        return False
+    return _CLEANUP_ZAP.search(text) is not None
+
+
+def _echo_homebrew_setup(output_dir: Path, hostname: str, *, requested: bool, zap: bool) -> None:
+    """Warn when the framework sets cleanup = "zap"; otherwise say so when the host has no homebrew-packages.nix.
+
+    With "zap" the first switch does not stop at a Homebrew package, it uninstalls it, so the
+    notice about the missing file would be wrong.
+    """
+    if zap:
+        click.echo(
+            'Warning: modules/darwin/homebrew.nix sets cleanup = "zap". A switch would uninstall every Homebrew '
+            'package the flake does not list and delete the casks\' data. Change it to "check" before any switch; '
+            f"see 'Updating a flake from an older mac2nix' in {RUNBOOK}."
+        )
+        return
+    if (output_dir / "hosts" / "darwin" / hostname / "homebrew-packages.nix").exists():
+        return
+    hint = "" if requested else " `mac2nix generate --domains homebrew` writes the list."
+    click.echo(
+        f"No homebrew-packages.nix for host {hostname!r}: the first switch stops if this Mac has any "
+        f"Homebrew packages.{hint} See {RUNBOOK}."
+    )
+
+
+def _switch_stops_line(moved: int, left_out: int) -> str:
+    """What stops the first switch, from the counts of formulae moved by this scan and of items left out."""
+    parts = []
+    if moved:
+        parts.append("the Homebrew copies of the moved formulae that nix-darwin's cleanup check lists are uninstalled")
+    if left_out:
+        parts.append(f"the left-out items ({left_out}) are uninstalled or added to the flake")
+    if not parts:
+        return f"The scan knows of nothing to uninstall. Run the check described in {RUNBOOK} before the first switch."
+    return f"The first switch stops until {' and '.join(parts)}. See {RUNBOOK}."
+
+
+def _echo_homebrew(result: GenerateResult, output_dir: Path, hostname: str, *, zap: bool) -> None:
+    """Summarise a homebrew run: the counts, what stops the first switch, and the taps the switch will trust.
+
+    With *zap* no switch stops, so the line on what stops it is left out.
+    """
+    if result.homebrew_report is None:
+        return
+    meta_path = result.homebrew_report.parent / META_FILENAME
+    manifest = result.homebrew_audit_manifest or []
+    scanned = [e for e in manifest if e["kind"] == "formula" and not e["moved_earlier"]]
+    moved = sum(e["migrated"] for e in scanned)
+    stay = sum(e["carried"] and not e["migrated"] for e in scanned)
+    earlier = [e["name"] for e in manifest if e["moved_earlier"] and e["migrated"]]
+    # Nothing is installed for a formula that no longer qualifies, so it is not left out.
+    dropped = [e for e in manifest if e["moved_earlier"] and not e["migrated"]]
+    left_out = sum(not e["carried"] and not e["moved_earlier"] for e in manifest)
+    from_earlier = f" ({len(earlier)} more carried over from an earlier run)" if earlier else ""
+    click.echo(
+        f"Homebrew: {moved} of {len(scanned)} formulae move to nixpkgs{from_earlier}, {stay} stay in Homebrew; "
+        f"{left_out} item(s) are left out. Report: {result.homebrew_report}"
+    )
+    if dropped:
+        names = ", ".join(f"{e['name']} ({e['exclude_reason']})" for e in dropped)
+        click.echo(
+            f"No longer installed from nixpkgs: {names}. To keep one, add it to homebrew.brews in "
+            "configuration.nix, or install it another way."
+        )
+    if not zap:
+        click.echo(_switch_stops_line(moved, left_out))
+    if earlier:
+        click.echo(
+            f"Carried over from an earlier run: {', '.join(earlier)}. To stop installing one, "
+            f"delete its name from {MIGRATED_META_KEY} in {meta_path}."
+        )
+    for tap, old_ref in sorted(result.homebrew_lost_taps.items()):
+        click.echo(
+            f"Tap {tap} is no longer pinned: its remote was refused or could not be read, and this host had recorded "
+            f"{old_ref}. If its remote URL holds credentials, set one without them, then scan and generate again. "
+            f'If nix-homebrew manages this Mac, first put "{tap}": "{old_ref}" back under {TAPS_META_KEY} '
+            f"in {meta_path}."
+        )
+    if result.homebrew_taps:
+        click.echo("Taps pinned in flake.nix (the switch installs from these repositories as trusted):")
+    for tap, ref in sorted(result.homebrew_taps.items()):
+        user, repo = tap.split("/")
+        notes = []
+        if tap in result.homebrew_kept_taps:
+            notes.append("carried over from an earlier run; the tap has no git remote now")
+        # GitHub keeps the case of an owner or repository; tap names are lowercase.
+        if ref.lower() != f"github:{user}/homebrew-{repo}":
+            notes.append("not the default remote, check it")
+        click.echo(f"  {tap}: {ref}" + "".join(f"  [{note}]" for note in notes))
+    click.echo(
+        f"Before building, run `git add flake.nix .mac2nix-state.json hosts/darwin/{hostname}` in {output_dir}: "
+        "Nix ignores files that git does not track."
+    )
 
 
 def _check_scaffolded_framework(output_dir: Path) -> None:
@@ -441,7 +558,7 @@ def _check_host_registered(output_dir: Path, hostname: str) -> None:
 )
 @click.option(
     "--domains",
-    default="preferences,shell",
+    default="preferences,shell,homebrew",
     show_default=True,
     help=f"Comma-separated domains to generate. Allowed: {', '.join(_ALLOWED_DOMAINS)}.",
 )
@@ -450,7 +567,8 @@ def generate(output_dir: Path, hostname: str, scan_file: Path | None, domains: s
 
     Never invokes `nix flake lock`, `nix build`, `darwin-rebuild`, or `git`
     -- it only writes files and (for an inline scan) runs the existing
-    read-only scanners.
+    read-only scanners. The homebrew domain also rewrites the marked taps
+    block in flake.nix, which every host in the flake shares.
     """
     _check_scaffolded_framework(output_dir)
 
@@ -488,10 +606,13 @@ def generate(output_dir: Path, hostname: str, scan_file: Path | None, domains: s
             f"Shell: ported {result.shell.ported_functions} function(s), withheld {result.shell.withheld} "
             f"sensitive item(s){dependent}. Review shell.nix before committing or pushing it."
         )
+    zap = _sets_cleanup_zap(output_dir)
+    _echo_homebrew(result, output_dir, hostname, zap=zap)
     for domain, reason in sorted(result.skipped.items()):
         click.echo(f"Skipped {domain}: {reason}")
     if result.unrecognized:
         click.echo(f"Unrecognized (not generated): {', '.join(sorted(result.unrecognized))}")
+    _echo_homebrew_setup(output_dir, hostname, requested="homebrew" in requested_domains, zap=zap)
 
 
 @main.command()

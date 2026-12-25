@@ -15,7 +15,10 @@ from mac2nix.mappings.app_to_hm import APP_TO_HM_MODULE, HMModuleInfo, get_hm_mo
 from mac2nix.mappings.app_to_package import AppClassification, normalize_app_name
 from mac2nix.mappings.brew_to_nixpkgs import (
     BREW_TO_NIXPKGS,
+    NIXPKGS_VERSIONED_ATTRS,
+    REVIEWED_SAME_NAME,
     VERSION_MANAGER_FORMULAE,
+    MappingConfidence,
     NixpkgsEquivalent,
     get_nixpkgs_equivalent,
     is_unnecessary_in_nix,
@@ -72,7 +75,9 @@ __all__ = [
     "LAUNCHD_KEYS_TO_DROP",
     "LAUNCHD_LABEL_TO_SERVICE",
     "NETWORKING_MAP",
+    "NIXPKGS_VERSIONED_ATTRS",
     "POWER_SETTING_MAP",
+    "REVIEWED_SAME_NAME",
     "SECURITY_MAP",
     "SHELL_PROGRAM_MAP",
     "TIMEZONE_NIX_OPTION",
@@ -82,6 +87,7 @@ __all__ = [
     "ClassificationResult",
     "ClassificationTier",
     "HMModuleInfo",
+    "MappingConfidence",
     "NixOption",
     "NixpkgsEquivalent",
     "classify_app",
