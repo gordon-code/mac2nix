@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import shlex
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,8 @@ logger = logging.getLogger(__name__)
 # command can see Nix binaries — a bare command has no guarantee that a login
 # shell (and its profile.d sourcing) ran first.
 _NIX_PROFILE_SOURCE = ". /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh"
+
+_FLAKE_REF_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):")
 
 # Shared with scripts/prewarm_vm.py so the two Nix-install invocations can't drift apart.
 NIX_INSTALLER_URL = "https://install.determinate.systems/nix"
@@ -170,6 +174,26 @@ def compute_fidelity(source: SystemState, target: SystemState) -> FidelityReport
 # ---------------------------------------------------------------------------
 
 
+def _local_checkout(source: str) -> Path | None:
+    """The local directory *source* names, or None if it is a flake ref that the VM can fetch itself.
+
+    A flake ref has a scheme (`github:`, `git+https:`); anything else is a path.
+    Raises :exc:`VMError` for a path that is not a directory, and for a ref to a
+    local file (`path:`, `git+file:`), which the VM would look up on its own disk.
+    """
+    scheme = _FLAKE_REF_SCHEME.match(source)
+    if scheme is None:
+        path = Path(source)
+        if not path.is_dir():
+            msg = f"mac2nix source {source!r} is not a directory (a flake ref needs a scheme, such as github:)"
+            raise VMError(msg)
+        return path
+    if scheme[1].split("+")[-1].lower() in {"path", "file"}:
+        msg = f"mac2nix source {source!r} is not reachable from the VM: give the checkout's directory without a scheme"
+        raise VMError(msg)
+    return None
+
+
 class Validator:
     """Validates a generated nix-darwin config by deploying it into a Tart VM.
 
@@ -250,6 +274,7 @@ class Validator:
     def __init__(self, vm: TartVMManager, mac2nix_source: str = _DEFAULT_MAC2NIX_SOURCE) -> None:
         self._vm = vm
         self._mac2nix_source = mac2nix_source
+        self._local_source = _local_checkout(mac2nix_source)
 
     async def validate(self, flake_path: Path, source_state: SystemState) -> ValidationResult:
         """Run the full validation pipeline.
@@ -445,20 +470,16 @@ class Validator:
     async def _scan_vm(self) -> SystemState:
         """Run mac2nix inside the VM via nix run, SCP the result back, parse it.
 
-        When :attr:`_mac2nix_source` is the published default, runs the
-        GitHub-hosted flake directly — this is the existing, unchanged
-        behavior of the `mac2nix validate` CLI. Otherwise, `_mac2nix_source`
-        is treated as a local checkout path: it's SCPed into the VM (scoped
-        via :attr:`_LOCAL_SOURCE_EXCLUDE`) and run from there instead — used
-        by this plan's own nix_vm tests, whose generator code isn't published
-        to GitHub yet.
+        A flake ref in :attr:`_mac2nix_source` (the default is one) is run as
+        it is. A local checkout is SCPed into the VM (scoped via
+        :attr:`_LOCAL_SOURCE_EXCLUDE`) and run from there instead.
 
         Raises :exc:`VMError` if any step fails or the result cannot be parsed.
         """
         logger.debug("Running mac2nix scan in VM via nix run")
 
+        run_target = self._mac2nix_source
         if self._mac2nix_source == self._DEFAULT_MAC2NIX_SOURCE:
-            run_target = self._mac2nix_source
             # WARNING (not debug): this is a real supply-chain disclosure the
             # caller should see by default, not only under verbose logging --
             # see the SECURITY comment on _DEFAULT_MAC2NIX_SOURCE.
@@ -470,16 +491,18 @@ class Validator:
                 "once one exists",
                 run_target,
             )
-        else:
+        elif self._local_source is not None:
             await self._copy_flake_to_vm(
-                Path(self._mac2nix_source),
+                self._local_source,
                 remote_dir=self._REMOTE_SOURCE_DIR,
                 exclude=self._LOCAL_SOURCE_EXCLUDE,
                 what="mac2nix source",
             )
             run_target = self._REMOTE_SOURCE_DIR
 
-        nix_run_cmd = f"{_NIX_PROFILE_SOURCE} && nix run {run_target} -- scan -o {self._REMOTE_SCAN_PATH}"
+        # Quoted: a ref can hold `?` and `&`.
+        nix_run = f"nix run {shlex.quote(run_target)} -- scan -o {self._REMOTE_SCAN_PATH}"
+        nix_run_cmd = f"{_NIX_PROFILE_SOURCE} && {nix_run}"
         ok, _out, err = await self._vm.exec_command(["bash", "-c", nix_run_cmd], timeout=300)
         if not ok:
             raise VMError(f"mac2nix scan failed: {err.strip()}")
