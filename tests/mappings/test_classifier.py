@@ -560,9 +560,13 @@ class TestClassifyBrewFormulaExclusion:
 
     @pytest.mark.parametrize(
         ("formula", "reason"),
-        [(BrewFormula(name="ripgrep", pinned=True), "pinned"), (BrewFormula(name="terraform"), "unfree")],
+        [
+            (BrewFormula(name="ripgrep", pinned=True), "pinned"),
+            (BrewFormula(name="ripgrep", link=False), "unlinked"),
+            (BrewFormula(name="terraform"), "unfree"),
+        ],
     )
-    def test_pinned_and_blocked_are_found_without_a_state(self, formula: BrewFormula, reason: str) -> None:
+    def test_reasons_that_are_found_without_a_state(self, formula: BrewFormula, reason: str) -> None:
         result = classify_brew_formula(formula)
         assert result.metadata is not None
         assert result.metadata["exclude_auto_migrate"] is True

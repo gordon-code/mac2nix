@@ -146,6 +146,20 @@ class TestSplit:
         assert '{ name = "neovim"; args = [ "HEAD" ]; }' in out.darwin_module
         assert {e["name"]: e["exclude_reason"] for e in out.audit_manifest} == {"neovim": "build_options", "jq": None}
 
+    def test_an_unlinked_formula_stays_unlinked_in_homebrew(self) -> None:
+        formulae = [BrewFormula(name="ripgrep", link=False), BrewFormula(name="jq")]
+        out = generate_homebrew(_state(formulae=formulae))
+
+        assert "pkgs.ripgrep" not in out.home_manager_packages
+        assert '{ name = "ripgrep"; link = false; }' in out.darwin_module
+        assert {e["name"]: e["exclude_reason"] for e in out.audit_manifest} == {"jq": None, "ripgrep": "unlinked"}
+
+    def test_a_formula_unlinked_after_its_move_stays_in_nixpkgs(self) -> None:
+        out = generate_homebrew(_state(formulae=[BrewFormula(name="jq", link=False)]), moved_earlier=["jq"])
+
+        assert "pkgs.jq" in out.home_manager_packages
+        assert out.migrated_formulae == ["jq"]
+
     @pytest.mark.parametrize("arg", ['x"]; system("id")', "#{x}", "", "with x", "HEAD\n"])
     def test_a_formula_with_an_unsafe_build_option_is_left_out(self, arg: str) -> None:
         out = generate_homebrew(_state(formulae=[BrewFormula(name="widget", args=["HEAD", arg])]))

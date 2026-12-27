@@ -264,7 +264,10 @@ def _split_formulae(
     classified: _Classified = []
     for formula in sorted(state.formulae, key=lambda f: f.name):
         if is_valid_package_name(formula.name) and all(_BUILD_OPTION.fullmatch(arg) for arg in formula.args):
-            classified.append((formula, classify_brew_formula(formula, state)))
+            # One that was unlinked after its move leaves PATH to the nixpkgs copy, so that copy must stay.
+            unlinked_later = formula.link is False and formula.name in moved_earlier
+            judged = formula.model_copy(update={"link": None}) if unlinked_later else formula
+            classified.append((formula, classify_brew_formula(judged, state)))
         else:
             manifest.append(_entry("formula", _shown(formula.name), carried=False, reason="invalid_name"))
 
