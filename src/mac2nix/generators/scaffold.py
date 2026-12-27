@@ -18,7 +18,7 @@ import yaml
 
 from mac2nix.generators import Mac2NixError
 from mac2nix.generators._flake_blocks import META_FILENAME as _META_FILENAME
-from mac2nix.generators._flake_blocks import splice_block
+from mac2nix.generators._flake_blocks import STATE_FILENAME, splice_block, write_atomic
 from mac2nix.generators._nix_render import nix_string
 
 logger = logging.getLogger(__name__)
@@ -107,16 +107,12 @@ def age_key_path(username: str) -> Path:
     return _age_key_path(username)
 
 
-def _write_host_config(host_dir: Path, hostname: str, username: str) -> None:
-    host_dir.mkdir(parents=True)
-    template = _read_template("hosts", "darwin", "configuration.nix")
-    (host_dir / "configuration.nix").write_text(_render_placeholders(template, hostname, username))
-
-
-def _write_user_file(user_file: Path, hostname: str, username: str) -> None:
-    template = _read_template("users", "user.nix")
-    user_file.parent.mkdir(parents=True, exist_ok=True)
-    user_file.write_text(_render_placeholders(template, hostname, username))
+def _write_new_file(path: Path, text: str, created: list[Path]) -> None:
+    """Write *text* to *path* and record it in *created*; raises FileExistsError if *path* already exists."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x") as handle:
+        created.append(path)
+        handle.write(text)
 
 
 def generate_age_key(username: str, *, key_dir: Path | None = None) -> str:
@@ -275,24 +271,22 @@ def _run_sops(cmd: list[str], cwd: Path, env: dict[str, str], step: str) -> subp
     return result
 
 
-def _create_host_secrets_file(output_dir: Path, hostname: str, age_key_path: Path) -> None:
+def _create_host_secrets_file(output_dir: Path, hostname: str, age_key_path: Path, created: list[Path]) -> None:
     """Create+smoke-test `secrets/{hostname}.yaml`, then overwrite it with an empty document.
 
     Uses SOPS_AGE_KEY_FILE (never argv) to scope the sops subprocess to this
     host's own key, exercising the `path_regex` entry `_regenerate_sops_yaml()`
-    just wrote.
+    just wrote. The file is recorded in *created*; an existing one is never
+    overwritten (FileExistsError).
     """
     if shutil.which("sops") is None:
         msg = "sops is not available — install sops (e.g. `nix shell nixpkgs#sops`) to use add-host"
         raise ScaffoldError(msg)
 
-    secrets_dir = output_dir / "secrets"
-    secrets_dir.mkdir(exist_ok=True)
-    secrets_path = secrets_dir / f"{hostname}.yaml"
-
+    secrets_path = output_dir / "secrets" / f"{hostname}.yaml"
     env = {**os.environ, "SOPS_AGE_KEY_FILE": str(age_key_path)}
 
-    secrets_path.write_text(yaml.safe_dump({"_mac2nix_smoke_test": "placeholder"}))
+    _write_new_file(secrets_path, yaml.safe_dump({"_mac2nix_smoke_test": "placeholder"}), created)
     _run_sops(["sops", "--encrypt", "--in-place", str(secrets_path)], output_dir, env, "smoke-test encrypt")
 
     decrypted = _run_sops(["sops", "--decrypt", str(secrets_path)], output_dir, env, "smoke-test decrypt")
@@ -304,45 +298,37 @@ def _create_host_secrets_file(output_dir: Path, hostname: str, age_key_path: Pat
     _run_sops(["sops", "--encrypt", "--in-place", str(secrets_path)], output_dir, env, "final empty-document encrypt")
 
 
-def _cleanup_after_failed_add_host(  # noqa: PLR0913
-    output_dir: Path,
-    hostname: str,
-    host_dir: Path,
-    user_file: Path,
-    *,
-    user_file_created: bool,
-    age_key_generated: bool,
-    username: str,
-) -> None:
-    """Remove only what this failed `add_host()` call itself created, then self-heal flake.nix/.sops.yaml.
+def _roll_back(created: list[Path], shared_before: dict[Path, str | None]) -> None:
+    """Undo a failed `add_host()` call: remove what it *created*, then restore the shared files it rewrites.
 
-    Re-invokes `_regenerate_flake_hosts_block()`/`_regenerate_sops_yaml()`
-    against the now-reduced host set so neither file ends up referencing a
-    host whose directory no longer exists. That re-invocation's own failure
-    is logged, never raised — the original exception is always what
-    propagates, since preserving the real root cause matters more than a
-    secondary cleanup-time failure.
+    *created* holds only paths the call itself brought into existence, in order. A
+    directory is removed only when empty, so anything else placed in it survives.
+    *shared_before* maps each shared file to its earlier text (None: it did not
+    exist). A failure here is logged, never raised, so that the original exception
+    is what propagates.
     """
-    shutil.rmtree(host_dir, ignore_errors=True)
+    for path in reversed(created):
+        try:
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Cleanup after failed add-host could not remove %s: %s", path, exc)
 
-    if user_file_created:
-        user_file.unlink(missing_ok=True)
-
-    if age_key_generated:
-        _age_key_path(username).unlink(missing_ok=True)
-
-    (output_dir / "secrets" / f"{hostname}.yaml").unlink(missing_ok=True)
-
-    try:
-        metas = _load_all_host_metadata(output_dir)
-        _regenerate_flake_hosts_block(output_dir, metas)
-        _regenerate_sops_yaml(output_dir, metas)
-    except Exception:
-        logger.warning(
-            "Cleanup after failed add-host for %r could not fully regenerate flake.nix/.sops.yaml — "
-            "these files may still reference the removed host and require manual inspection.",
-            hostname,
-        )
+    for path, before in shared_before.items():
+        try:
+            if before is None:
+                path.unlink(missing_ok=True)
+            elif path.read_text() != before:
+                write_atomic(path, before)
+        except Exception as exc:
+            logger.warning(
+                "Cleanup after failed add-host could not restore %s (%s) — "
+                "it may still reference the removed host and requires manual inspection.",
+                path,
+                exc,
+            )
 
 
 def add_host(
@@ -374,9 +360,10 @@ def add_host(
     the CLI's own path-traversal check.
 
     Returns the new host's age key public fingerprint.
-    Raises :exc:`ScaffoldError` on any failure — anything this specific call
-    created is rolled back, and flake.nix/.sops.yaml are re-regenerated
-    against the resulting, unchanged host set.
+    Raises :exc:`ScaffoldError` if *hostname* is registered or already has a
+    `secrets/<hostname>.yaml`, before anything is written. On any later failure,
+    only what this specific call created is removed, and flake.nix, .sops.yaml and
+    the state file get their earlier content back.
 
     Not safe for concurrent invocations against the same *output_dir* —
     its read-glob-write cycle on flake.nix/.sops.yaml assumes single-operator,
@@ -401,19 +388,29 @@ def add_host(
         raise ScaffoldError(msg)
 
     host_dir = output_dir / "hosts" / "darwin" / hostname
-    if host_dir.exists():
+    if os.path.lexists(host_dir):
         raise ScaffoldError(f"host {hostname!r} is already registered")
+    secrets_path = output_dir / "secrets" / f"{hostname}.yaml"
+    if os.path.lexists(secrets_path):
+        msg = (
+            f"{secrets_path} already exists — add-host will not overwrite it, and the new host's key could not "
+            "decrypt it. Move it out of the way, then run add-host again"
+        )
+        raise ScaffoldError(msg)
 
     user_file = output_dir / "users" / f"{username}.nix"
-    user_file_created = False
-    age_key_generated = False
+    created: list[Path] = []
+    shared_before: dict[Path, str | None] = {}
 
     try:
-        _write_host_config(host_dir, hostname, username)
+        host_dir.mkdir(parents=True)
+        created.append(host_dir)
+        config = _render_placeholders(_read_template("hosts", "darwin", "configuration.nix"), hostname, username)
+        _write_new_file(host_dir / "configuration.nix", config, created)
 
         if not user_file.exists():
-            user_file_created = True
-            _write_user_file(user_file, hostname, username)
+            user_config = _render_placeholders(_read_template("users", "user.nix"), hostname, username)
+            _write_new_file(user_file, user_config, created)
 
         key_path = _age_key_path(username)
         if key_path.resolve().is_relative_to(output_dir.resolve()):
@@ -421,29 +418,23 @@ def add_host(
             raise ScaffoldError(msg)
 
         fingerprint = generate_age_key(username)
-        age_key_generated = True
+        created.append(key_path)
 
         if not confirm_backup(fingerprint):
             msg = "age key backup not confirmed — aborting before flake/sops regeneration"
             raise ScaffoldError(msg)
 
         meta = {"hostname": hostname, "username": username, "system": system, "age_public_key": fingerprint}
-        (host_dir / _META_FILENAME).write_text(json.dumps(meta, indent=2))
+        _write_new_file(host_dir / _META_FILENAME, json.dumps(meta, indent=2), created)
 
+        for path in (flake_path, output_dir / ".sops.yaml", output_dir / STATE_FILENAME):
+            shared_before[path] = path.read_text() if path.exists() else None
         metas = _load_all_host_metadata(output_dir)
         _regenerate_flake_hosts_block(output_dir, metas)
         _regenerate_sops_yaml(output_dir, metas)
-        _create_host_secrets_file(output_dir, hostname, key_path)
+        _create_host_secrets_file(output_dir, hostname, key_path, created)
     except Exception:
-        _cleanup_after_failed_add_host(
-            output_dir,
-            hostname,
-            host_dir,
-            user_file,
-            user_file_created=user_file_created,
-            age_key_generated=age_key_generated,
-            username=username,
-        )
+        _roll_back(created, shared_before)
         raise
 
     return fingerprint
