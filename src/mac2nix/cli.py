@@ -344,6 +344,7 @@ def add_host_cmd(output_dir: Path, hostname: str, username: str, system: str, op
                 # you can search for in the 1Password app, the title is.
                 click.echo(f"Backed up to 1Password vault {op_vault!r} as {title!r}, verified by read-back.")
                 return True
+        click.echo(f"The new private key is in {age_key_path(current_username)}. Aborting now deletes it again.")
         while not click.confirm("Have you backed up the private key?", default=False):
             click.echo("This key cannot be recovered if lost — please back it up before continuing.")
         return True

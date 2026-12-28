@@ -367,8 +367,8 @@ class TestAddHostFiles:
 
     def test_second_host_same_username_failure_leaves_shared_user_file_untouched(self, tmp_path: Path) -> None:
         """A second host sharing an existing username must not have its shared
-        users/<name>.nix rolled back if that second host's add_host() call fails —
-        user_file_created is False for it, since the file predates this call."""
+        users/<name>.nix rolled back if that second host's add_host() call fails,
+        since the file predates this call."""
         output_dir = tmp_path / "repo"
         init_framework(output_dir)
 
@@ -524,21 +524,31 @@ class TestAddHostFiles:
         assert prompts == []
         assert not (tmp_path / "age-keys").exists()
 
-    @pytest.mark.parametrize("damage", ["repeated marker", "bad sidecar"])
-    def test_a_damaged_framework_is_reported_before_a_key_is_made(self, tmp_path: Path, damage: str) -> None:
+    @pytest.mark.parametrize(
+        ("sidecar", "message"),
+        [
+            (None, "exactly once"),
+            ("{not json", "cannot read"),
+            ("[]", "must be an object"),
+            ("{}", "must be an object"),
+        ],
+    )
+    def test_a_damaged_framework_is_reported_before_a_key_is_made(
+        self, tmp_path: Path, sidecar: str | None, message: str
+    ) -> None:
         output_dir = tmp_path / "repo"
         init_framework(output_dir)
         with _mocked_crypto("age1hosta-fingerprint"):
             add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
-        if damage == "repeated marker":
+        if sidecar is None:
             flake_path = output_dir / "flake.nix"
             flake_path.write_text(flake_path.read_text() + "# MAC2NIX:HOSTS:BEGIN\n")
         else:
-            (output_dir / "hosts" / "darwin" / "hosta" / ".mac2nix-meta.json").write_text("{not json")
+            (output_dir / "hosts" / "darwin" / "hosta" / ".mac2nix-meta.json").write_text(sidecar)
 
         with (
             patch("mac2nix.generators.scaffold.generate_age_key") as generate,
-            pytest.raises(ScaffoldError, match="exactly once" if damage == "repeated marker" else "cannot read"),
+            pytest.raises(ScaffoldError, match=message),
         ):
             add_host(output_dir, "hostb", "bob", confirm_backup=lambda _: True)
 
@@ -571,6 +581,8 @@ class TestAddHostFiles:
             add_host(output_dir, "hosta", "alice", confirm_backup=decline)
 
         assert [path.name for path in host_dir.iterdir()] == ["notes.nix"]
+        with pytest.raises(ScaffoldError, match="exists, but 'hosta' is not registered"):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
 
     def test_a_dangling_user_file_link_survives_a_failure(self, tmp_path: Path) -> None:
         output_dir = tmp_path / "repo"

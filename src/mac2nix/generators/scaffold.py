@@ -39,6 +39,8 @@ def has_hosts_sentinels(flake_content: str) -> bool:
     return _HOSTS_BEGIN in flake_content and _HOSTS_END in flake_content
 
 
+_META_KEYS = ("hostname", "username", "system", "age_public_key")
+
 _TEMPLATES_ROOT = ("templates", "scaffold")
 
 
@@ -149,7 +151,7 @@ def generate_age_key(username: str, *, key_dir: Path | None = None) -> str:
     if actual_dir_mode != 0o700:
         raise ScaffoldError(f"failed to set age key directory permissions to 0700 (got {oct(actual_dir_mode)})")
 
-    # The key reaches key_path only when it is complete, so a failure or Ctrl-C leaves no key there.
+    # The key reaches key_path only when it is complete, so a failed or interrupted age-keygen leaves none.
     with tempfile.TemporaryDirectory(dir=key_path.parent, prefix=".mac2nix-") as tmp:
         new_key = Path(tmp) / key_path.name
         result = subprocess.run(  # noqa: S603
@@ -182,9 +184,12 @@ def _load_all_host_metadata(output_dir: Path) -> list[dict[str, Any]]:
     metas = []
     for path in meta_paths:
         try:
-            metas.append(json.loads(path.read_text()))
+            meta = json.loads(path.read_text())
         except ValueError as exc:
             raise ScaffoldError(f"cannot read {path}: {exc}") from exc
+        if not isinstance(meta, dict) or not all(isinstance(meta.get(key), str) for key in _META_KEYS):
+            raise ScaffoldError(f"{path} must be an object with the strings {', '.join(_META_KEYS)}")
+        metas.append(meta)
     return metas
 
 
@@ -401,8 +406,11 @@ def add_host(
     _check_framework(output_dir)
 
     host_dir = output_dir / "hosts" / "darwin" / hostname
-    if os.path.lexists(host_dir):
+    if (host_dir / _META_FILENAME).exists():
         raise ScaffoldError(f"host {hostname!r} is already registered")
+    if os.path.lexists(host_dir):
+        msg = f"{host_dir} exists, but {hostname!r} is not registered — move it out of the way, then run add-host again"
+        raise ScaffoldError(msg)
     secrets_path = output_dir / "secrets" / f"{hostname}.yaml"
     if os.path.lexists(secrets_path):
         msg = (
