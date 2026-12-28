@@ -584,6 +584,23 @@ class TestScanVMSourceSelection:
         source_names = {Path(src).name for src in sources}
         assert source_names == {"flake.nix"}
 
+    def test_a_file_name_in_a_relative_source_cannot_become_an_scp_option(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "flake.nix").touch()
+        (tmp_path / "-oProxyCommand=made-up").touch()
+        monkeypatch.chdir(tmp_path)
+        run = AsyncMock(return_value=(0, "", ""))
+
+        with patch("mac2nix.vm.validator.async_run_command", new=run):
+            validator = Validator(_make_vm(exec_result=(True, "", "")), mac2nix_source=".")
+            asyncio.run(validator._copy_flake_to_vm(Path(), exclude=frozenset({".git"})))
+
+        assert run.await_args is not None
+        sources = run.await_args.args[0][14:-1]
+        assert len(sources) == 2
+        assert all(Path(source).is_absolute() for source in sources)
+
     @pytest.mark.parametrize(
         ("source", "quoted"),
         [

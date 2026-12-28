@@ -207,7 +207,7 @@ class Validator:
 
     :param vm: :class:`TartVMManager` whose clone is running by the time :meth:`validate` is called.
     :param mac2nix_source: What the VM scans with: a flake ref with a scheme, or a local checkout's directory.
-    :raises VMError: if the VM could not get *mac2nix_source*.
+    :raises VMError: if *mac2nix_source* is neither a directory nor a ref that the VM can reach.
     """
 
     # Remote paths inside the VM.
@@ -345,6 +345,8 @@ class Validator:
         Raises :exc:`VMError` if scp fails or the VM has no IP.
         """
         remote_dir = remote_dir or self._REMOTE_FLAKE_DIR
+        # Absolute, or scp would read a file named "-oProxyCommand=..." in "." as an option.
+        local_path = local_path.resolve()
         ip = await self._vm.get_ip()
         if not ip:
             raise VMError(f"Cannot copy {what} — VM has no IP address")
