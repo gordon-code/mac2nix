@@ -213,9 +213,6 @@ class Validator:
     _REMOTE_SCAN_PATH = "/tmp/mac2nix-state.json"  # noqa: S108
     _REMOTE_SOURCE_DIR = "/tmp/mac2nix-source"  # noqa: S108
 
-    # Default preserves today's `mac2nix validate` CLI behavior exactly — only
-    # this plan's own nix_vm tests pass a local checkout path instead.
-    #
     # SECURITY: intentionally unpinned (no ?ref=/?rev=). `nix run` resolves this
     # to whatever upstream/main's HEAD is at call time and executes it inside the
     # Tart VM. This is a known, deliberate gap, not an oversight — it cannot be
