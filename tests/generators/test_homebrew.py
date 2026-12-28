@@ -161,8 +161,24 @@ class TestSplit:
         assert "pkgs.nodejs\n" in out.home_manager_packages
         assert '"node"' not in out.darwin_module
         assert out.migrated_formulae == ["node"]
-        assert _entry(out, "formula", "node")["moved_earlier"] is True
+        assert _entry(out, "formula", "node")["moved_earlier"] is False  # still installed
         assert _entry(out, "formula", "node@24")["exclude_reason"] == "multiple_versions"
+
+    @pytest.mark.parametrize(
+        ("formula", "casks", "reason"),
+        [
+            (BrewFormula(name="ripgrep", link=False), [BrewCask(name="ripgrep")], "cask_pairing"),
+            (BrewFormula(name="ripgrep", link=False, pinned=True), [], "pinned"),
+        ],
+    )
+    def test_an_unlinked_formula_that_no_longer_qualifies_goes_back_to_homebrew(
+        self, formula: BrewFormula, casks: list[BrewCask], reason: str
+    ) -> None:
+        out = generate_homebrew(_state(formulae=[formula], casks=casks), moved_earlier=["ripgrep"])
+
+        assert '{ name = "ripgrep"; link = false; }' in out.darwin_module
+        assert "pkgs.ripgrep" not in out.home_manager_packages
+        assert _entry(out, "formula", "ripgrep")["exclude_reason"] == reason
 
     @pytest.mark.parametrize("arg", ['x"]; system("id")', "#{x}", "", "with x", "HEAD\n"])
     def test_a_formula_with_an_unsafe_build_option_is_left_out(self, arg: str) -> None:

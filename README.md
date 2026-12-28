@@ -95,7 +95,8 @@ them over in `packages.nix` on later runs, as long as they still qualify (the
 report marks them `"moved_earlier": true`). If you no longer want one of them,
 delete its name from `homebrew_migrated` before you run `generate` again. A moved
 formula that you only unlink in Homebrew (`brew unlink`) also stays in
-`packages.nix`. One
+`packages.nix`, but its Homebrew copy still has to be uninstalled before the
+switch. One
 that no longer qualifies (a cask of the same name appeared, say) is dropped
 from `packages.nix`; `generate` and the report say which, why, and what to do
 (add it to `homebrew.brews` in `configuration.nix`, or install it another way).

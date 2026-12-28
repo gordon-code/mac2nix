@@ -48,7 +48,7 @@ class HomebrewGeneratorOutput:
     `resolved_attr`, `confidence`, `migrated`, `carried`, `exclude_reason`, `note` and
     `moved_earlier`. All formulae are listed; casks, taps and App Store apps only when
     they are left out (`carried` False). `moved_earlier` is True for a formula that an
-    earlier run moved to nixpkgs and that is now uninstalled or unlinked: it is kept
+    earlier run moved to nixpkgs and the scan no longer contains: it is kept
     (`migrated`) while it still qualifies, otherwise listed with `migrated` False,
     `carried` False and the reason it no longer qualifies.
     `taps` maps each pinned tap name to its flake reference; `kept_taps` names those
@@ -260,14 +260,15 @@ def _split_formulae(
     state: HomebrewState, pinned: Mapping[str, str], moved_earlier: Collection[str]
 ) -> tuple[list[str | dict[str, Any]], set[str], list[dict[str, Any]]]:
     """Brew entries to render, nixpkgs paths for `home.packages`, and one manifest entry per formula."""
-    # A formula that was unlinked after its move counts as uninstalled: the nixpkgs copy is the one in use.
-    in_use = [f for f in state.formulae if f.link is not False or f.name not in moved_earlier]
-    state = state.model_copy(update={"formulae": in_use})
+    # Unlinked after its move, so the nixpkgs copy is the one on PATH: being unlinked, or another version, is
+    # no reason to take that copy away.
+    replaced = {f.name for f in state.formulae if f.link is False and f.name in moved_earlier}
     manifest: list[dict[str, Any]] = []
     classified: _Classified = []
     for formula in sorted(state.formulae, key=lambda f: f.name):
         if is_valid_package_name(formula.name) and all(_BUILD_OPTION.fullmatch(arg) for arg in formula.args):
-            classified.append((formula, classify_brew_formula(formula, state)))
+            judged = formula.model_copy(update={"link": None}) if formula.name in replaced else formula
+            classified.append((formula, classify_brew_formula(judged, state)))
         else:
             manifest.append(_entry("formula", _shown(formula.name), carried=False, reason="invalid_name"))
 
@@ -286,7 +287,7 @@ def _split_formulae(
             "note": metadata.get("note"),
             "moved_earlier": is_earlier,
         }
-        if _migrates(result) and (is_earlier or _attr(result) not in conflicting):
+        if _migrates(result) and (is_earlier or formula.name in replaced or _attr(result) not in conflicting):
             packages.add(str(result.nix_path))
             manifest.append(_entry("formula", formula.name, carried=True, migrated=True, **decision))
             continue
