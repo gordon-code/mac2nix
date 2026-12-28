@@ -147,8 +147,9 @@ For each package the check listed, either keep it in Homebrew or uninstall it.
 
 - To keep it, add it to `homebrew.brews` or `homebrew.casks` in `hosts/darwin/<host>/configuration.nix`,
   not in the generated files (`generate` rewrites those). Build again. If the formula's line in
-  `brew bundle dump --file=-` says `link: true`, write it as `{ name = "node@22"; link = true; }`:
-  without `link`, the switch unlinks a formula that Homebrew does not link by default.
+  `brew bundle dump --file=-` has a `link:` value, copy it, as in `{ name = "node@22"; link = true; }`:
+  without `link`, the switch goes back to Homebrew's default. It unlinks a formula that Homebrew does
+  not link by default, and links one that you had unlinked.
 - To uninstall it, do so right before the switch: the tool is missing until the switch succeeds. First
   look for the moved tools in the build result; if one is missing, the switch will not bring it:
 

@@ -48,7 +48,7 @@ class HomebrewGeneratorOutput:
     `resolved_attr`, `confidence`, `migrated`, `carried`, `exclude_reason`, `note` and
     `moved_earlier`. All formulae are listed; casks, taps and App Store apps only when
     they are left out (`carried` False). `moved_earlier` is True for a formula that an
-    earlier run moved to nixpkgs and the scan no longer contains: it is kept
+    earlier run moved to nixpkgs and that is now uninstalled or unlinked: it is kept
     (`migrated`) while it still qualifies, otherwise listed with `migrated` False,
     `carried` False and the reason it no longer qualifies.
     `taps` maps each pinned tap name to its flake reference; `kept_taps` names those
@@ -260,14 +260,14 @@ def _split_formulae(
     state: HomebrewState, pinned: Mapping[str, str], moved_earlier: Collection[str]
 ) -> tuple[list[str | dict[str, Any]], set[str], list[dict[str, Any]]]:
     """Brew entries to render, nixpkgs paths for `home.packages`, and one manifest entry per formula."""
+    # A formula that was unlinked after its move counts as uninstalled: the nixpkgs copy is the one in use.
+    in_use = [f for f in state.formulae if f.link is not False or f.name not in moved_earlier]
+    state = state.model_copy(update={"formulae": in_use})
     manifest: list[dict[str, Any]] = []
     classified: _Classified = []
     for formula in sorted(state.formulae, key=lambda f: f.name):
         if is_valid_package_name(formula.name) and all(_BUILD_OPTION.fullmatch(arg) for arg in formula.args):
-            # One that was unlinked after its move leaves PATH to the nixpkgs copy, so that copy must stay.
-            unlinked_later = formula.link is False and formula.name in moved_earlier
-            judged = formula.model_copy(update={"link": None}) if unlinked_later else formula
-            classified.append((formula, classify_brew_formula(judged, state)))
+            classified.append((formula, classify_brew_formula(formula, state)))
         else:
             manifest.append(_entry("formula", _shown(formula.name), carried=False, reason="invalid_name"))
 
@@ -349,7 +349,8 @@ def generate_homebrew(
     *known_refs* maps tap names to the flake references this host already pins, and
     *moved_earlier* names the formulae an earlier run moved to nixpkgs (valid package
     names). A formula moved earlier that the scan no longer contains, because it was
-    uninstalled from Homebrew, stays in `home.packages` while it still qualifies.
+    uninstalled from Homebrew, stays in `home.packages` while it still qualifies. So
+    does one that is still installed but unlinked.
     The scan is untrusted: only :func:`tap_flake_ref` decides what a tap is pinned to.
     """
     pinned, unpinned, kept_taps, lost_taps = _pin_taps(state, known_refs or {})

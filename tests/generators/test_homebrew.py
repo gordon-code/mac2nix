@@ -155,10 +155,14 @@ class TestSplit:
         assert {e["name"]: e["exclude_reason"] for e in out.audit_manifest} == {"jq": None, "ripgrep": "unlinked"}
 
     def test_a_formula_unlinked_after_its_move_stays_in_nixpkgs(self) -> None:
-        out = generate_homebrew(_state(formulae=[BrewFormula(name="jq", link=False)]), moved_earlier=["jq"])
+        formulae = [BrewFormula(name="node", link=False), BrewFormula(name="node@24")]
+        out = generate_homebrew(_state(formulae=formulae), moved_earlier=["node"])
 
-        assert "pkgs.jq" in out.home_manager_packages
-        assert out.migrated_formulae == ["jq"]
+        assert "pkgs.nodejs\n" in out.home_manager_packages
+        assert '"node"' not in out.darwin_module
+        assert out.migrated_formulae == ["node"]
+        assert _entry(out, "formula", "node")["moved_earlier"] is True
+        assert _entry(out, "formula", "node@24")["exclude_reason"] == "multiple_versions"
 
     @pytest.mark.parametrize("arg", ['x"]; system("id")', "#{x}", "", "with x", "HEAD\n"])
     def test_a_formula_with_an_unsafe_build_option_is_left_out(self, arg: str) -> None:

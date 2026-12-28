@@ -78,12 +78,15 @@ from the scaffold's `require_sha` rule. If the scan could not tell, the comment
 says that, and the cask is not exempted: without a checksum, a new install
 fails. A formula is not moved when a service
 of it is registered, when a cask has the same name, when it is pinned, when it
-was installed with `--HEAD` or build options (these are kept), when it is not
-linked, so its commands are not on your `PATH` (it stays unlinked), when its
+was installed with `--HEAD` or build options (these are kept), when you unlinked
+it with `brew unlink` or its link step failed (it stays unlinked), when its
 mapping is only a guess, when it needs an unfree licence or is a different
 program under the same name, or when you installed more than one version of the
 same runtime, even if the other one stays in Homebrew for another reason. The
 scan does not see a version that Homebrew only installed as a dependency.
+Formulae that Homebrew never links by default (`node@22` or `openjdk`, say) do
+move when no other version is installed, and their commands are then on your
+`PATH`.
 
 Once a formula has moved to nixpkgs, you will uninstall it from Homebrew, and
 your next scan no longer contains it. `generate` therefore records the moved
@@ -118,7 +121,7 @@ codes, which the report also gives for formulae that stay in Homebrew:
 | `cask_pairing` | A cask with the same name is installed. |
 | `pinned` | The formula is pinned in Homebrew. |
 | `build_options` | The formula was installed with `--HEAD` or a build option. |
-| `unlinked` | Homebrew does not link the formula (`link: false`), so its commands are not on `PATH`. |
+| `unlinked` | Homebrew normally links the formula, but it is not linked now (`link: false`). |
 | `unfree` | The nixpkgs package needs an unfree licence. |
 | `not_equivalent` | The nixpkgs package of that name is a different program. |
 | `third_party_tap` | The formula comes from a third-party tap. |
