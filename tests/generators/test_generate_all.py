@@ -155,6 +155,23 @@ class TestGenerateAll:
         # sentinel-parsing failure must have that file survive on disk.
         assert (host_dir / "preferences.nix").exists()
 
+    @pytest.mark.parametrize("damage", ["swapped", "repeated"])
+    def test_unusable_sentinel_markers_leave_configuration_nix_unchanged(self, tmp_path: Path, damage: str) -> None:
+        output_dir = tmp_path / "repo"
+        host_dir = _register_fake_host(output_dir, "myhost")
+        config_path = host_dir / "configuration.nix"
+        begin, end = "# MAC2NIX:GENERATE:BEGIN", "# MAC2NIX:GENERATE:END"
+        head, tail = config_path.read_text().split(begin)[0], "\n}\n"
+        middle = '\n  networking.hostName = "made-up";\n  '
+        block = f"{end}{middle}{begin}" if damage == "swapped" else f"{begin}\n  {end}{middle}{begin}\n  {end}"
+        config_path.write_text(head + block + tail)
+        before = config_path.read_text()
+
+        with pytest.raises(GenerateError, match="sentinel"):
+            generate_all(_full_state(), output_dir, "myhost", {"preferences"})
+
+        assert config_path.read_text() == before
+
     def test_missing_configuration_nix_raises_clear_generate_error(self, tmp_path: Path) -> None:
         """A registered host whose configuration.nix was deleted must raise a
         purpose-written GenerateError, not a raw `FileNotFoundError`.

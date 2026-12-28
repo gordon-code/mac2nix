@@ -260,11 +260,15 @@ def _split_formulae(
     state: HomebrewState, pinned: Mapping[str, str], moved_earlier: Collection[str]
 ) -> tuple[list[str | dict[str, Any]], set[str], list[dict[str, Any]]]:
     """Brew entries to render, nixpkgs paths for `home.packages`, and one manifest entry per formula."""
+    # Unlinked after its move, so the nixpkgs copy is the one on PATH: being unlinked, or another version, is
+    # no reason to take that copy away.
+    replaced = {f.name for f in state.formulae if f.link is False and f.name in moved_earlier}
     manifest: list[dict[str, Any]] = []
     classified: _Classified = []
     for formula in sorted(state.formulae, key=lambda f: f.name):
         if is_valid_package_name(formula.name) and all(_BUILD_OPTION.fullmatch(arg) for arg in formula.args):
-            classified.append((formula, classify_brew_formula(formula, state)))
+            judged = formula.model_copy(update={"link": None}) if formula.name in replaced else formula
+            classified.append((formula, classify_brew_formula(judged, state)))
         else:
             manifest.append(_entry("formula", _shown(formula.name), carried=False, reason="invalid_name"))
 
@@ -283,7 +287,7 @@ def _split_formulae(
             "note": metadata.get("note"),
             "moved_earlier": is_earlier,
         }
-        if _migrates(result) and (is_earlier or _attr(result) not in conflicting):
+        if _migrates(result) and (is_earlier or formula.name in replaced or _attr(result) not in conflicting):
             packages.add(str(result.nix_path))
             manifest.append(_entry("formula", formula.name, carried=True, migrated=True, **decision))
             continue
@@ -346,7 +350,8 @@ def generate_homebrew(
     *known_refs* maps tap names to the flake references this host already pins, and
     *moved_earlier* names the formulae an earlier run moved to nixpkgs (valid package
     names). A formula moved earlier that the scan no longer contains, because it was
-    uninstalled from Homebrew, stays in `home.packages` while it still qualifies.
+    uninstalled from Homebrew, stays in `home.packages` while it still qualifies. So
+    does one that is still installed but unlinked.
     The scan is untrusted: only :func:`tap_flake_ref` decides what a tap is pinned to.
     """
     pinned, unpinned, kept_taps, lost_taps = _pin_taps(state, known_refs or {})

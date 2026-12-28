@@ -355,6 +355,8 @@ class TestConfirmOrDefault:
             )
 
         assert result.exit_code == 0, result.output
+        prompt = result.output.index("Have you backed up")
+        assert "/Users/alice/.config/sops/age/keys.txt" in result.output[:prompt]
         assert (output_dir / "hosts" / "darwin" / "myhost").is_dir()
         # "Register another host?" defaults False on EOF (no second host); "Run nix
         # flake lock now?" defaults True on EOF, so the (mocked) lock step still runs.

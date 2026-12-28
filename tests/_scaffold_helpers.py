@@ -61,12 +61,8 @@ def _nix_config_env_prefix_args() -> list[str]:
     return [env_bin, f"NIX_CONFIG=extra-access-tokens = github.com={token}"]
 
 
-def _has_age_keygen() -> bool:
-    return shutil.which("age-keygen") is not None
-
-
 def _has_add_host_crypto_deps() -> bool:
-    return _has_age_keygen() and shutil.which("sops") is not None
+    return shutil.which("age-keygen") is not None and shutil.which("sops") is not None
 
 
 @contextlib.contextmanager

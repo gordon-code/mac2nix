@@ -210,6 +210,21 @@ class TestValidateMac2nixSourceOption:
         _, kwargs = mock_validator_cls.call_args
         assert kwargs["mac2nix_source"] == "."
 
+    def test_a_bad_source_is_refused_before_a_vm_is_cloned(self, tmp_path: Path) -> None:
+        scan_file = tmp_path / "state.json"
+        scan_file.write_text(_make_state().to_json())
+
+        with (
+            patch("mac2nix.vm.manager.TartVMManager.is_available", return_value=True),
+            patch("mac2nix.vm.manager.TartVMManager.clone", new=AsyncMock()) as clone,
+        ):
+            args = ["--flake-path", str(tmp_path), "--scan-file", str(scan_file)]
+            result = CliRunner().invoke(main, ["validate", *args, "--mac2nix-source", str(tmp_path / "typo")])
+
+        assert result.exit_code != 0
+        assert "is not a directory" in result.output
+        clone.assert_not_awaited()
+
 
 # ---------------------------------------------------------------------------
 # discover command — registration and help

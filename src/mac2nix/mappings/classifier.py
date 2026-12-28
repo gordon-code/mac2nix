@@ -436,6 +436,8 @@ def _brew_exclude_reason(
         return "pinned"
     if formula.args:
         return "build_options"
+    if formula.link is False:  # its commands are not on PATH, and nixpkgs would put them there
+        return "unlinked"
     return equivalent.blocked
 
 
@@ -446,8 +448,8 @@ def classify_brew_formula(formula: BrewFormula, homebrew_state: HomebrewState | 
     carries the mapping `confidence`. When the formula should stay in
     Homebrew, metadata also has `exclude_auto_migrate` and the first matching
     `exclude_reason`. A running service or a same-named cask is found only
-    through *homebrew_state*; a pin, build options or a blocked mapping are
-    found without it.
+    through *homebrew_state*; a pin, build options, a missing link or a blocked
+    mapping are found without it.
     Whether to move the formula is the caller's decision.
     """
     if homebrew_state is None:

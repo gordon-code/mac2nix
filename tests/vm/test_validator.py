@@ -584,6 +584,60 @@ class TestScanVMSourceSelection:
         source_names = {Path(src).name for src in sources}
         assert source_names == {"flake.nix"}
 
+    def test_a_file_name_in_a_relative_source_cannot_become_an_scp_option(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "flake.nix").touch()
+        (tmp_path / "-oProxyCommand=made-up").touch()
+        monkeypatch.chdir(tmp_path)
+        run = AsyncMock(return_value=(0, "", ""))
+
+        with patch("mac2nix.vm.validator.async_run_command", new=run):
+            validator = Validator(_make_vm(exec_result=(True, "", "")), mac2nix_source=".")
+            asyncio.run(validator._copy_flake_to_vm(Path(), exclude=frozenset({".git"})))
+
+        assert run.await_args is not None
+        sources = run.await_args.args[0][14:-1]
+        assert len(sources) == 2
+        assert all(Path(source).is_absolute() for source in sources)
+
+    @pytest.mark.parametrize(
+        ("source", "quoted"),
+        [
+            ("github:gordon-code/mac2nix/v1.2.3", "github:gordon-code/mac2nix/v1.2.3"),
+            (
+                "git+https://example.com/mac2nix?ref=main&rev=0123",
+                "'git+https://example.com/mac2nix?ref=main&rev=0123'",
+            ),
+        ],
+    )
+    def test_a_flake_ref_other_than_the_default_runs_without_a_copy(self, source: str, quoted: str) -> None:
+        vm = _make_vm(exec_result=(True, "", ""))
+        vm_state = _base_state(shell=ShellConfig(shell_type="fish"))
+
+        async def _run() -> SystemState:
+            with (
+                patch("mac2nix.vm.validator.async_run_command", new=AsyncMock(return_value=(0, "", ""))),
+                patch.object(SystemState, "from_json", return_value=vm_state),
+            ):
+                return await Validator(vm, mac2nix_source=source)._scan_vm()
+
+        assert asyncio.run(_run()) is vm_state
+        assert vm.exec_command.await_count == 1
+        assert f"nix run {quoted} -- scan" in vm.exec_command.await_args.args[0][2]
+
+    @pytest.mark.parametrize(
+        ("source", "message"),
+        [
+            ("no-such-directory", "is not a directory"),
+            ("path:/made-up/mac2nix", "not reachable from the VM"),
+            ("git+file:///made-up/mac2nix", "not reachable from the VM"),
+        ],
+    )
+    def test_a_source_the_vm_cannot_get_is_refused_at_once(self, source: str, message: str) -> None:
+        with pytest.raises(VMError, match=message):
+            Validator(_make_vm(), mac2nix_source=source)
+
 
 # ---------------------------------------------------------------------------
 # Validator._bootstrap_nix_darwin() — idempotency

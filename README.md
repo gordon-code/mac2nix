@@ -78,18 +78,25 @@ from the scaffold's `require_sha` rule. If the scan could not tell, the comment
 says that, and the cask is not exempted: without a checksum, a new install
 fails. A formula is not moved when a service
 of it is registered, when a cask has the same name, when it is pinned, when it
-was installed with `--HEAD` or build options (these are kept), when its
+was installed with `--HEAD` or build options (these are kept), when you unlinked
+it with `brew unlink` or its link step failed (it stays unlinked), when its
 mapping is only a guess, when it needs an unfree licence or is a different
 program under the same name, or when you installed more than one version of the
 same runtime, even if the other one stays in Homebrew for another reason. The
 scan does not see a version that Homebrew only installed as a dependency.
+Formulae that Homebrew never links by default (`node@22` or `openjdk`, say) do
+move when no other version is installed, and their commands are then on your
+`PATH`.
 
 Once a formula has moved to nixpkgs, you will uninstall it from Homebrew, and
 your next scan no longer contains it. `generate` therefore records the moved
 formulae in `homebrew_migrated` in the host's `.mac2nix-meta.json` and carries
 them over in `packages.nix` on later runs, as long as they still qualify (the
 report marks them `"moved_earlier": true`). If you no longer want one of them,
-delete its name from `homebrew_migrated` before you run `generate` again. One
+delete its name from `homebrew_migrated` before you run `generate` again. A moved
+formula that you only unlink in Homebrew (`brew unlink`) also stays in
+`packages.nix`, but its Homebrew copy still has to be uninstalled before the
+switch. One
 that no longer qualifies (a cask of the same name appeared, say) is dropped
 from `packages.nix`; `generate` and the report say which, why, and what to do
 (add it to `homebrew.brews` in `configuration.nix`, or install it another way).
@@ -115,6 +122,7 @@ codes, which the report also gives for formulae that stay in Homebrew:
 | `cask_pairing` | A cask with the same name is installed. |
 | `pinned` | The formula is pinned in Homebrew. |
 | `build_options` | The formula was installed with `--HEAD` or a build option. |
+| `unlinked` | Homebrew normally links the formula, but it is not linked now (`link: false`). |
 | `unfree` | The nixpkgs package needs an unfree licence. |
 | `not_equivalent` | The nixpkgs package of that name is a different program. |
 | `third_party_tap` | The formula comes from a third-party tap. |

@@ -17,7 +17,6 @@ import pytest
 import yaml
 
 from mac2nix.generators import Mac2NixError
-from mac2nix.generators import scaffold as scaffold_module
 from mac2nix.generators._flake_blocks import rebuild_taps_block
 from mac2nix.generators.scaffold import (
     ScaffoldError,
@@ -27,7 +26,7 @@ from mac2nix.generators.scaffold import (
     has_hosts_sentinels,
     init_framework,
 )
-from tests._scaffold_helpers import _has_add_host_crypto_deps, _has_age_keygen, _redirect_age_keys
+from tests._scaffold_helpers import _has_add_host_crypto_deps, _redirect_age_keys
 
 _EXPECTED_FRAMEWORK_FILES = [
     ".gitignore",
@@ -116,12 +115,12 @@ class TestInitFramework:
 
 
 @pytest.fixture
-def require_age_keygen() -> None:
-    if not _has_age_keygen():
-        pytest.skip("age-keygen not on PATH")
+def require_add_host_crypto_deps() -> None:
+    if not _has_add_host_crypto_deps():
+        pytest.skip("age-keygen and/or sops not on PATH")
 
 
-@pytest.mark.usefixtures("require_age_keygen")
+@pytest.mark.usefixtures("require_add_host_crypto_deps")
 class TestGenerateAgeKey:
     def test_permissions_and_fingerprint(self, tmp_path: Path) -> None:
         key_dir = tmp_path / "keys"
@@ -148,6 +147,42 @@ class TestGenerateAgeKey:
 
         assert key_path.stat().st_mtime_ns == before_mtime
         assert key_path.read_text() == before_content
+
+
+@pytest.mark.parametrize("ending", ["fails", "is interrupted"])
+def test_an_unfinished_age_keygen_leaves_no_key(tmp_path: Path, ending: str) -> None:
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        Path(cmd[-1]).write_text("half a made-up key")
+        if ending == "is interrupted":
+            raise KeyboardInterrupt
+        return subprocess.CompletedProcess(cmd, 1, "", "disk full")
+
+    with (
+        patch("mac2nix.generators.scaffold.shutil.which", return_value="/made-up/tool"),
+        patch("mac2nix.generators.scaffold.subprocess.run", side_effect=fake_run),
+        pytest.raises(KeyboardInterrupt if ending == "is interrupted" else ScaffoldError),
+    ):
+        generate_age_key("alice", key_dir=tmp_path / "keys")
+
+    assert list((tmp_path / "keys").iterdir()) == []
+
+
+def test_a_key_that_appears_during_age_keygen_is_not_replaced(tmp_path: Path) -> None:
+    key_path = tmp_path / "keys" / "keys.txt"
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        Path(cmd[-1]).write_text("# public key: age1made-up\n")
+        key_path.write_text("another made-up key")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        patch("mac2nix.generators.scaffold.shutil.which", return_value="/made-up/tool"),
+        patch("mac2nix.generators.scaffold.subprocess.run", side_effect=fake_run),
+        pytest.raises(FileExistsError),
+    ):
+        generate_age_key("alice", key_dir=key_path.parent)
+
+    assert key_path.read_text() == "another made-up key"
 
 
 def test_age_key_path_matches_internal_construction() -> None:
@@ -182,6 +217,11 @@ def _mocked_crypto(*fingerprints: str):
         patch("mac2nix.generators.scaffold._create_host_secrets_file"),
     ):
         yield
+
+
+def _snapshot(root: Path) -> dict[str, str]:
+    """Every file under *root* with its text."""
+    return {str(path.relative_to(root)): path.read_text() for path in root.rglob("*") if path.is_file()}
 
 
 class TestAddHostFiles:
@@ -287,10 +327,7 @@ class TestAddHostFiles:
 
         flake_content = (output_dir / "flake.nix").read_text()
         assert "hosta" not in flake_content
-        # The cleanup handler's self-heal always regenerates .sops.yaml (even to an
-        # empty creation_rules list) — its presence isn't the point, its content is.
-        if (output_dir / ".sops.yaml").is_file():
-            assert "hosta" not in (output_dir / ".sops.yaml").read_text()
+        assert not (output_dir / ".sops.yaml").exists()
 
     def test_late_sops_failure_rolls_back_and_reverts_flake_and_sops(self, tmp_path: Path) -> None:
         """A failure in the sops-shelling step (Step 6) must undo everything Step 4-6 already
@@ -330,8 +367,8 @@ class TestAddHostFiles:
 
     def test_second_host_same_username_failure_leaves_shared_user_file_untouched(self, tmp_path: Path) -> None:
         """A second host sharing an existing username must not have its shared
-        users/<name>.nix rolled back if that second host's add_host() call fails —
-        user_file_created is False for it, since the file predates this call."""
+        users/<name>.nix rolled back if that second host's add_host() call fails,
+        since the file predates this call."""
         output_dir = tmp_path / "repo"
         init_framework(output_dir)
 
@@ -356,20 +393,11 @@ class TestAddHostFiles:
         assert user_file.stat().st_mtime_ns == before_mtime
         assert user_file.read_text() == before_content
 
-    def test_cleanup_time_regeneration_failure_does_not_mask_original_exception(self, tmp_path: Path) -> None:
-        """If cleanup's own re-invocation of _regenerate_sops_yaml() fails, the
-        ORIGINAL add_host() failure must still propagate — not the cleanup-time one."""
+    def test_a_failing_rollback_does_not_mask_the_original_exception(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
         output_dir = tmp_path / "repo"
         init_framework(output_dir)
-
-        real_regenerate_sops_yaml = scaffold_module._regenerate_sops_yaml
-        calls: list[int] = []
-
-        def flaky_regenerate_sops_yaml(output_dir: Path, metas: list[dict]) -> None:
-            calls.append(1)
-            if len(calls) == 2:
-                raise RuntimeError("cleanup-time regen failure")
-            real_regenerate_sops_yaml(output_dir, metas)
 
         with (
             patch("mac2nix.generators.scaffold.generate_age_key", return_value="age1hosta-fingerprint"),
@@ -377,10 +405,196 @@ class TestAddHostFiles:
                 "mac2nix.generators.scaffold._create_host_secrets_file",
                 side_effect=ScaffoldError("sops failed for testing"),
             ),
-            patch("mac2nix.generators.scaffold._regenerate_sops_yaml", side_effect=flaky_regenerate_sops_yaml),
+            patch("mac2nix.generators.scaffold.write_atomic", side_effect=OSError("disk full")),
+            caplog.at_level(logging.WARNING, logger="mac2nix.generators.scaffold"),
             pytest.raises(ScaffoldError, match="sops failed for testing"),
         ):
             add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+
+        assert "could not restore" in caplog.text
+        assert "disk full" in caplog.text
+
+    def test_an_existing_secrets_file_stops_add_host_before_it_writes_anything(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        secrets_path = output_dir / "secrets" / "hosta.yaml"
+        secrets_path.parent.mkdir()
+        secrets_path.write_text("wifi: made-up-ciphertext\n")
+        before = _snapshot(output_dir)
+
+        with (
+            patch("mac2nix.generators.scaffold.generate_age_key", side_effect=ScaffoldError("age key already exists")),
+            pytest.raises(ScaffoldError) as excinfo,
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+
+        assert _snapshot(output_dir) == before
+        assert "hosta.yaml already exists" in str(excinfo.value)
+
+    def test_a_secrets_file_that_appears_during_the_backup_prompt_survives(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        secrets_path = output_dir / "secrets" / "hosta.yaml"
+
+        def confirm(_fingerprint: str) -> bool:
+            secrets_path.parent.mkdir()
+            secrets_path.write_text("wifi: made-up-ciphertext\n")
+            return True
+
+        with (
+            patch("mac2nix.generators.scaffold.generate_age_key", return_value="age1hosta-fingerprint"),
+            patch("mac2nix.generators.scaffold._run_sops", side_effect=ScaffoldError("sops must not run")),
+            pytest.raises(FileExistsError),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=confirm)
+
+        assert secrets_path.read_text() == "wifi: made-up-ciphertext\n"
+        assert not (output_dir / "hosts" / "darwin" / "hosta").exists()
+
+    def test_a_secrets_file_the_failed_call_created_is_removed(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+
+        with (
+            patch("mac2nix.generators.scaffold.generate_age_key", return_value="age1hosta-fingerprint"),
+            patch("mac2nix.generators.scaffold._run_sops", side_effect=ScaffoldError("sops failed for testing")),
+            pytest.raises(ScaffoldError, match="sops failed for testing"),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+
+        assert not (output_dir / "secrets" / "hosta.yaml").exists()
+
+    @pytest.mark.parametrize("fails_at", ["age key", "secrets"])
+    def test_a_failure_leaves_hand_edited_shared_files_as_they_were(self, tmp_path: Path, fails_at: str) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        with _mocked_crypto("age1hosta-fingerprint"):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+        sops_path = output_dir / ".sops.yaml"
+        sops_path.write_text(sops_path.read_text() + "# recovery recipient: age1made-up-recovery\n")
+        flake_path = output_dir / "flake.nix"
+        flake_path.write_text(flake_path.read_text().replace("# MAC2NIX:HOSTS:END", "# mine\n# MAC2NIX:HOSTS:END"))
+        before = _snapshot(output_dir)
+
+        error = ScaffoldError("failed for testing")
+        with (
+            patch(
+                "mac2nix.generators.scaffold.generate_age_key",
+                side_effect=error if fails_at == "age key" else ["age1hostb-fingerprint"],
+            ),
+            patch("mac2nix.generators.scaffold._create_host_secrets_file", side_effect=error),
+            pytest.raises(ScaffoldError, match="failed for testing"),
+        ):
+            add_host(output_dir, "hostb", "bob", confirm_backup=lambda _: True)
+
+        assert _snapshot(output_dir) == before
+
+    def test_an_existing_age_key_survives_the_failure_it_causes(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        key_path = tmp_path / "age-keys" / "alice" / "keys.txt"
+        key_path.parent.mkdir(parents=True)
+        key_path.write_text("made-up key")
+
+        with (
+            _redirect_age_keys(tmp_path / "age-keys"),
+            patch("mac2nix.generators.scaffold.shutil.which", return_value="/made-up/tool"),
+            pytest.raises(ScaffoldError, match="age key already exists"),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+
+        assert key_path.read_text() == "made-up key"
+        assert not (output_dir / "hosts" / "darwin" / "hosta").exists()
+
+    def test_a_missing_sops_is_reported_before_a_key_is_made(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        prompts: list[str] = []
+
+        with (
+            _redirect_age_keys(tmp_path / "age-keys"),
+            patch(
+                "mac2nix.generators.scaffold.shutil.which",
+                side_effect=lambda tool: None if tool == "sops" else f"/made-up/{tool}",
+            ),
+            pytest.raises(ScaffoldError, match="sops is not available"),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda fp: not prompts.append(fp))
+
+        assert prompts == []
+        assert not (tmp_path / "age-keys").exists()
+
+    @pytest.mark.parametrize(
+        ("sidecar", "message"),
+        [
+            (None, "exactly once"),
+            ("{not json", "cannot read"),
+            ("[]", "must be an object"),
+            ("{}", "must be an object"),
+        ],
+    )
+    def test_a_damaged_framework_is_reported_before_a_key_is_made(
+        self, tmp_path: Path, sidecar: str | None, message: str
+    ) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        with _mocked_crypto("age1hosta-fingerprint"):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+        if sidecar is None:
+            flake_path = output_dir / "flake.nix"
+            flake_path.write_text(flake_path.read_text() + "# MAC2NIX:HOSTS:BEGIN\n")
+        else:
+            (output_dir / "hosts" / "darwin" / "hosta" / ".mac2nix-meta.json").write_text(sidecar)
+
+        with (
+            patch("mac2nix.generators.scaffold.generate_age_key") as generate,
+            pytest.raises(ScaffoldError, match=message),
+        ):
+            add_host(output_dir, "hostb", "bob", confirm_backup=lambda _: True)
+
+        generate.assert_not_called()
+
+    def test_an_interrupt_rolls_back(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        before = _snapshot(output_dir)
+
+        def interrupt(_fingerprint: str) -> bool:
+            raise KeyboardInterrupt
+
+        with _mocked_crypto("age1hosta-fingerprint"), pytest.raises(KeyboardInterrupt):
+            add_host(output_dir, "hosta", "alice", confirm_backup=interrupt)
+
+        assert _snapshot(output_dir) == before
+        assert not (output_dir / "hosts" / "darwin" / "hosta").exists()
+
+    def test_a_file_placed_in_the_new_host_folder_survives_a_failure(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        host_dir = output_dir / "hosts" / "darwin" / "hosta"
+
+        def decline(_fingerprint: str) -> bool:
+            (host_dir / "notes.nix").write_text("{ }")
+            return False
+
+        with _mocked_crypto("age1hosta-fingerprint"), pytest.raises(ScaffoldError, match="not confirmed"):
+            add_host(output_dir, "hosta", "alice", confirm_backup=decline)
+
+        assert [path.name for path in host_dir.iterdir()] == ["notes.nix"]
+        with pytest.raises(ScaffoldError, match="exists, but 'hosta' is not registered"):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+
+    def test_a_dangling_user_file_link_survives_a_failure(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        user_file = output_dir / "users" / "alice.nix"
+        user_file.parent.mkdir()
+        user_file.symlink_to(tmp_path / "not-mounted" / "alice.nix")
+
+        with _mocked_crypto("age1hosta-fingerprint"), pytest.raises(FileExistsError):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+
+        assert user_file.is_symlink()
 
     def test_age_key_path_inside_output_dir_raises_before_generating_key(self, tmp_path: Path) -> None:
         """Guards against a resolved age-key path landing inside output_dir — a real
@@ -460,12 +674,6 @@ class TestAddHostFiles:
 # ---------------------------------------------------------------------------
 # add_host() — real sops/age integration (nix-marked)
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def require_add_host_crypto_deps() -> None:
-    if not _has_add_host_crypto_deps():
-        pytest.skip("age-keygen and/or sops not on PATH")
 
 
 @pytest.mark.nix
