@@ -205,7 +205,9 @@ class Validator:
     5. Compare the VM's :class:`SystemState` against the source using
        :func:`compute_fidelity`.
 
-    :param vm: Active :class:`TartVMManager` with a running clone.
+    :param vm: :class:`TartVMManager` whose clone is running by the time :meth:`validate` is called.
+    :param mac2nix_source: What the VM scans with: a flake ref with a scheme, or a local checkout's directory.
+    :raises VMError: if the VM could not get *mac2nix_source*.
     """
 
     # Remote paths inside the VM.

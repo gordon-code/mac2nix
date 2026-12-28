@@ -10,6 +10,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ import yaml
 
 from mac2nix.generators import Mac2NixError
 from mac2nix.generators._flake_blocks import META_FILENAME as _META_FILENAME
-from mac2nix.generators._flake_blocks import STATE_FILENAME, splice_block, write_atomic
+from mac2nix.generators._flake_blocks import STATE_FILENAME, inner_span, splice_block, write_atomic
 from mac2nix.generators._nix_render import nix_string
 
 logger = logging.getLogger(__name__)
@@ -148,28 +149,25 @@ def generate_age_key(username: str, *, key_dir: Path | None = None) -> str:
     if actual_dir_mode != 0o700:
         raise ScaffoldError(f"failed to set age key directory permissions to 0700 (got {oct(actual_dir_mode)})")
 
-    result = subprocess.run(  # noqa: S603
-        ["age-keygen", "-o", str(key_path)],  # noqa: S607
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise ScaffoldError(f"age-keygen failed: {result.stderr.strip()}")
+    # The key reaches key_path only when it is complete, so a failure or Ctrl-C leaves no key there.
+    with tempfile.TemporaryDirectory(dir=key_path.parent, prefix=".mac2nix-") as tmp:
+        new_key = Path(tmp) / key_path.name
+        result = subprocess.run(  # noqa: S603
+            ["age-keygen", "-o", str(new_key)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise ScaffoldError(f"age-keygen failed: {result.stderr.strip()}")
 
-    # From here on, a real private key file exists at key_path. Self-clean on
-    # any failure so this function's contract is "either returns a valid
-    # fingerprint or leaves no file behind" — independent of whether the
-    # caller correctly tracks that generation happened.
-    try:
-        key_path.chmod(0o600)
-        actual_mode = stat.S_IMODE(key_path.stat().st_mode)
+        new_key.chmod(0o600)
+        actual_mode = stat.S_IMODE(new_key.stat().st_mode)
         if actual_mode != 0o600:
             raise ScaffoldError(f"failed to set age key file permissions to 0600 (got {oct(actual_mode)})")
-        return _parse_age_public_key(key_path)
-    except BaseException:
-        key_path.unlink(missing_ok=True)
-        raise
+        fingerprint = _parse_age_public_key(new_key)
+        os.link(new_key, key_path)  # unlike a rename, fails if a key has appeared there meanwhile
+    return fingerprint
 
 
 def _parse_age_public_key(key_path: Path) -> str:
@@ -181,7 +179,13 @@ def _parse_age_public_key(key_path: Path) -> str:
 
 def _load_all_host_metadata(output_dir: Path) -> list[dict[str, Any]]:
     meta_paths = sorted((output_dir / "hosts" / "darwin").glob(f"*/{_META_FILENAME}"))
-    return [json.loads(p.read_text()) for p in meta_paths]
+    metas = []
+    for path in meta_paths:
+        try:
+            metas.append(json.loads(path.read_text()))
+        except ValueError as exc:
+            raise ScaffoldError(f"cannot read {path}: {exc}") from exc
+    return metas
 
 
 def _regenerate_flake_hosts_block(output_dir: Path, metas: list[dict[str, Any]]) -> None:
@@ -329,6 +333,24 @@ def _roll_back(created: list[Path], shared_before: dict[Path, str | None]) -> No
             )
 
 
+def _check_framework(output_dir: Path) -> None:
+    """Raise ScaffoldError unless *output_dir* is a scaffolded framework that can take another host.
+
+    The markers and the other hosts' metadata are needed only after the backup
+    prompt; a failure then would delete the key that was just backed up.
+    """
+    flake_path = output_dir / "flake.nix"
+    flake_content = flake_path.read_text() if flake_path.is_file() else ""
+    if not has_hosts_sentinels(flake_content):
+        msg = f"{output_dir} is not a mac2nix-scaffolded framework — run `mac2nix init` first"
+        raise ScaffoldError(msg)
+    try:
+        inner_span(flake_content, "HOSTS")
+    except ValueError as exc:
+        raise ScaffoldError(str(exc)) from exc
+    _load_all_host_metadata(output_dir)
+
+
 def add_host(
     output_dir: Path,
     hostname: str,
@@ -376,14 +398,7 @@ def add_host(
     # this before this fix.
     output_dir = output_dir.resolve()
 
-    flake_path = output_dir / "flake.nix"
-    if not flake_path.is_file():
-        msg = f"{output_dir} is not a mac2nix-scaffolded framework — run `mac2nix init` first"
-        raise ScaffoldError(msg)
-    flake_content = flake_path.read_text()
-    if not has_hosts_sentinels(flake_content):
-        msg = f"{output_dir} is not a mac2nix-scaffolded framework — run `mac2nix init` first"
-        raise ScaffoldError(msg)
+    _check_framework(output_dir)
 
     host_dir = output_dir / "hosts" / "darwin" / hostname
     if os.path.lexists(host_dir):
@@ -425,7 +440,8 @@ def add_host(
         meta = {"hostname": hostname, "username": username, "system": system, "age_public_key": fingerprint}
         _write_new_file(host_dir / _META_FILENAME, json.dumps(meta, indent=2), created)
 
-        for path in (flake_path, output_dir / ".sops.yaml", output_dir / STATE_FILENAME):
+        for name in ("flake.nix", ".sops.yaml", STATE_FILENAME):
+            path = output_dir / name
             shared_before[path] = path.read_text() if path.exists() else None
         metas = _load_all_host_metadata(output_dir)
         _regenerate_flake_hosts_block(output_dir, metas)

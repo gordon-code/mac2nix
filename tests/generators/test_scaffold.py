@@ -149,6 +149,42 @@ class TestGenerateAgeKey:
         assert key_path.read_text() == before_content
 
 
+@pytest.mark.parametrize("ending", ["fails", "is interrupted"])
+def test_an_unfinished_age_keygen_leaves_no_key(tmp_path: Path, ending: str) -> None:
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        Path(cmd[-1]).write_text("half a made-up key")
+        if ending == "is interrupted":
+            raise KeyboardInterrupt
+        return subprocess.CompletedProcess(cmd, 1, "", "disk full")
+
+    with (
+        patch("mac2nix.generators.scaffold.shutil.which", return_value="/made-up/tool"),
+        patch("mac2nix.generators.scaffold.subprocess.run", side_effect=fake_run),
+        pytest.raises(KeyboardInterrupt if ending == "is interrupted" else ScaffoldError),
+    ):
+        generate_age_key("alice", key_dir=tmp_path / "keys")
+
+    assert list((tmp_path / "keys").iterdir()) == []
+
+
+def test_a_key_that_appears_during_age_keygen_is_not_replaced(tmp_path: Path) -> None:
+    key_path = tmp_path / "keys" / "keys.txt"
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        Path(cmd[-1]).write_text("# public key: age1made-up\n")
+        key_path.write_text("another made-up key")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        patch("mac2nix.generators.scaffold.shutil.which", return_value="/made-up/tool"),
+        patch("mac2nix.generators.scaffold.subprocess.run", side_effect=fake_run),
+        pytest.raises(FileExistsError),
+    ):
+        generate_age_key("alice", key_dir=key_path.parent)
+
+    assert key_path.read_text() == "another made-up key"
+
+
 def test_age_key_path_matches_internal_construction() -> None:
     assert age_key_path("alice") == Path("/Users/alice") / ".config" / "sops" / "age" / "keys.txt"
 
@@ -487,6 +523,26 @@ class TestAddHostFiles:
 
         assert prompts == []
         assert not (tmp_path / "age-keys").exists()
+
+    @pytest.mark.parametrize("damage", ["repeated marker", "bad sidecar"])
+    def test_a_damaged_framework_is_reported_before_a_key_is_made(self, tmp_path: Path, damage: str) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        with _mocked_crypto("age1hosta-fingerprint"):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+        if damage == "repeated marker":
+            flake_path = output_dir / "flake.nix"
+            flake_path.write_text(flake_path.read_text() + "# MAC2NIX:HOSTS:BEGIN\n")
+        else:
+            (output_dir / "hosts" / "darwin" / "hosta" / ".mac2nix-meta.json").write_text("{not json")
+
+        with (
+            patch("mac2nix.generators.scaffold.generate_age_key") as generate,
+            pytest.raises(ScaffoldError, match="exactly once" if damage == "repeated marker" else "cannot read"),
+        ):
+            add_host(output_dir, "hostb", "bob", confirm_backup=lambda _: True)
+
+        generate.assert_not_called()
 
     def test_an_interrupt_rolls_back(self, tmp_path: Path) -> None:
         output_dir = tmp_path / "repo"
