@@ -123,13 +123,15 @@ def generate_age_key(username: str, *, key_dir: Path | None = None) -> str:
     (never `Path.home()`), matching the path `lib/helpers.nix` interpolates
     for `sops.age.keyFile`.
 
-    Raises :exc:`ScaffoldError` if `age-keygen` is unavailable, or if a key
+    Raises :exc:`ScaffoldError` if `age-keygen` or `sops` is unavailable (without
+    sops, add_host() would fail only after the key was backed up), or if a key
     already exists at the target path — an existing key is never regenerated
     or overwritten, since doing so orphans every secret already encrypted to it.
     """
-    if shutil.which("age-keygen") is None:
-        msg = "age-keygen is not available — install age (e.g. `nix shell nixpkgs#age`) to use add-host"
-        raise ScaffoldError(msg)
+    for tool, package in (("age-keygen", "age"), ("sops", "sops")):
+        if shutil.which(tool) is None:
+            msg = f"{tool} is not available — install {package} (e.g. `nix shell nixpkgs#{package}`) to use add-host"
+            raise ScaffoldError(msg)
 
     key_path = _age_key_path(username, key_dir)
 
@@ -165,7 +167,7 @@ def generate_age_key(username: str, *, key_dir: Path | None = None) -> str:
         if actual_mode != 0o600:
             raise ScaffoldError(f"failed to set age key file permissions to 0600 (got {oct(actual_mode)})")
         return _parse_age_public_key(key_path)
-    except Exception:
+    except BaseException:
         key_path.unlink(missing_ok=True)
         raise
 
@@ -279,10 +281,6 @@ def _create_host_secrets_file(output_dir: Path, hostname: str, age_key_path: Pat
     just wrote. The file is recorded in *created*; an existing one is never
     overwritten (FileExistsError).
     """
-    if shutil.which("sops") is None:
-        msg = "sops is not available — install sops (e.g. `nix shell nixpkgs#sops`) to use add-host"
-        raise ScaffoldError(msg)
-
     secrets_path = output_dir / "secrets" / f"{hostname}.yaml"
     env = {**os.environ, "SOPS_AGE_KEY_FILE": str(age_key_path)}
 
@@ -433,7 +431,7 @@ def add_host(
         _regenerate_flake_hosts_block(output_dir, metas)
         _regenerate_sops_yaml(output_dir, metas)
         _create_host_secrets_file(output_dir, hostname, key_path, created)
-    except Exception:
+    except BaseException:  # Ctrl-C too, or the next run would find a half-registered host
         _roll_back(created, shared_before)
         raise
 

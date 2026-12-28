@@ -26,7 +26,7 @@ from mac2nix.generators.scaffold import (
     has_hosts_sentinels,
     init_framework,
 )
-from tests._scaffold_helpers import _has_add_host_crypto_deps, _has_age_keygen, _redirect_age_keys
+from tests._scaffold_helpers import _has_add_host_crypto_deps, _redirect_age_keys
 
 _EXPECTED_FRAMEWORK_FILES = [
     ".gitignore",
@@ -115,12 +115,12 @@ class TestInitFramework:
 
 
 @pytest.fixture
-def require_age_keygen() -> None:
-    if not _has_age_keygen():
-        pytest.skip("age-keygen not on PATH")
+def require_add_host_crypto_deps() -> None:
+    if not _has_add_host_crypto_deps():
+        pytest.skip("age-keygen and/or sops not on PATH")
 
 
-@pytest.mark.usefixtures("require_age_keygen")
+@pytest.mark.usefixtures("require_add_host_crypto_deps")
 class TestGenerateAgeKey:
     def test_permissions_and_fingerprint(self, tmp_path: Path) -> None:
         key_dir = tmp_path / "keys"
@@ -407,7 +407,6 @@ class TestAddHostFiles:
 
         with (
             patch("mac2nix.generators.scaffold.generate_age_key", return_value="age1hosta-fingerprint"),
-            patch("mac2nix.generators.scaffold.shutil.which", return_value="/made-up/sops"),
             patch("mac2nix.generators.scaffold._run_sops", side_effect=ScaffoldError("sops must not run")),
             pytest.raises(FileExistsError),
         ):
@@ -422,7 +421,6 @@ class TestAddHostFiles:
 
         with (
             patch("mac2nix.generators.scaffold.generate_age_key", return_value="age1hosta-fingerprint"),
-            patch("mac2nix.generators.scaffold.shutil.which", return_value="/made-up/sops"),
             patch("mac2nix.generators.scaffold._run_sops", side_effect=ScaffoldError("sops failed for testing")),
             pytest.raises(ScaffoldError, match="sops failed for testing"),
         ):
@@ -454,6 +452,55 @@ class TestAddHostFiles:
             add_host(output_dir, "hostb", "bob", confirm_backup=lambda _: True)
 
         assert _snapshot(output_dir) == before
+
+    def test_an_existing_age_key_survives_the_failure_it_causes(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        key_path = tmp_path / "age-keys" / "alice" / "keys.txt"
+        key_path.parent.mkdir(parents=True)
+        key_path.write_text("made-up key")
+
+        with (
+            _redirect_age_keys(tmp_path / "age-keys"),
+            patch("mac2nix.generators.scaffold.shutil.which", return_value="/made-up/tool"),
+            pytest.raises(ScaffoldError, match="age key already exists"),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+
+        assert key_path.read_text() == "made-up key"
+        assert not (output_dir / "hosts" / "darwin" / "hosta").exists()
+
+    def test_a_missing_sops_is_reported_before_a_key_is_made(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        prompts: list[str] = []
+
+        with (
+            _redirect_age_keys(tmp_path / "age-keys"),
+            patch(
+                "mac2nix.generators.scaffold.shutil.which",
+                side_effect=lambda tool: None if tool == "sops" else f"/made-up/{tool}",
+            ),
+            pytest.raises(ScaffoldError, match="sops is not available"),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda fp: not prompts.append(fp))
+
+        assert prompts == []
+        assert not (tmp_path / "age-keys").exists()
+
+    def test_an_interrupt_rolls_back(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        before = _snapshot(output_dir)
+
+        def interrupt(_fingerprint: str) -> bool:
+            raise KeyboardInterrupt
+
+        with _mocked_crypto("age1hosta-fingerprint"), pytest.raises(KeyboardInterrupt):
+            add_host(output_dir, "hosta", "alice", confirm_backup=interrupt)
+
+        assert _snapshot(output_dir) == before
+        assert not (output_dir / "hosts" / "darwin" / "hosta").exists()
 
     def test_a_file_placed_in_the_new_host_folder_survives_a_failure(self, tmp_path: Path) -> None:
         output_dir = tmp_path / "repo"
@@ -559,12 +606,6 @@ class TestAddHostFiles:
 # ---------------------------------------------------------------------------
 # add_host() — real sops/age integration (nix-marked)
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def require_add_host_crypto_deps() -> None:
-    if not _has_add_host_crypto_deps():
-        pytest.skip("age-keygen and/or sops not on PATH")
 
 
 @pytest.mark.nix

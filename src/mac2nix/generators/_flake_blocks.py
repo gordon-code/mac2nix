@@ -1,7 +1,7 @@
 """Marked blocks in the scaffold's files, and the taps block built from every host's sidecar.
 
 A block sits between ``# MAC2NIX:<NAME>:BEGIN`` and ``# MAC2NIX:<NAME>:END``.
-Its content is rewritten wholesale and its hash is kept in
+Its content is rewritten wholesale. The hash of a flake.nix block is kept in
 ``.mac2nix-state.json``, so a later rewrite can warn about a hand-edit.
 
 This module cannot import ``mac2nix.generators`` names at top level (that
