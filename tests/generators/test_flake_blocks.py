@@ -16,7 +16,14 @@ import pytest
 
 from mac2nix._brew_taps import tap_input_name
 from mac2nix.generators import _flake_blocks
-from mac2nix.generators._flake_blocks import META_FILENAME, TAPS_META_KEY, has_taps_markers, rebuild_taps_block
+from mac2nix.generators._flake_blocks import (
+    META_FILENAME,
+    TAPS_META_KEY,
+    has_taps_markers,
+    rebuild_taps_block,
+    refuse_symlinks,
+    replace_file,
+)
 from mac2nix.generators.scaffold import init_framework
 
 _BEGIN = "# MAC2NIX:TAPS:BEGIN"
@@ -229,6 +236,121 @@ class TestRebuildTapsBlockRefusals:
         assert _snapshot(output_dir) == before
 
 
+class TestMissingSidecar:
+    """A host whose sidecar was lost still needs the inputs its homebrew-packages.nix names."""
+
+    @staticmethod
+    def _lose_sidecar(output_dir: Path) -> None:
+        sidecar = _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        name = tap_input_name("acme/tools", _DEFAULT_REF)
+        (sidecar.parent / "homebrew-packages.nix").write_text(f'{{ inputs, ... }}: {{ x = inputs."{name}"; }}\n')
+        rebuild_taps_block(output_dir)
+        sidecar.unlink()
+
+    def test_dropping_a_still_used_input_raises_and_changes_nothing(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
+        before = _snapshot(output_dir)
+
+        with pytest.raises(ValueError, match=r"hosta.*\.mac2nix-meta\.json is missing"):
+            rebuild_taps_block(output_dir)
+
+        assert _snapshot(output_dir) == before
+
+    def test_an_input_another_host_still_pins_is_not_a_loss(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {"acme/tools": _DEFAULT_REF}))
+
+        rebuild_taps_block(output_dir)
+
+        assert tap_input_name("acme/tools", _DEFAULT_REF) in _block(output_dir)
+
+    def test_non_host_directory_under_hosts_darwin_does_not_block_tap_removal(self, output_dir: Path) -> None:
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        rebuild_taps_block(output_dir)
+        name = tap_input_name("acme/tools", _DEFAULT_REF)
+        common_dir = output_dir / "hosts" / "darwin" / "common"
+        common_dir.mkdir(parents=True)
+        (common_dir / "shared.nix").write_text(f"# old ref: {name}\n{{ }}\n")
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {}))
+
+        rebuild_taps_block(output_dir)
+
+        assert name not in _block(output_dir)
+
+    def test_query_param_tap_name_in_taps_block_is_not_treated_as_declared_input(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        name = tap_input_name("acme/tools", _DEFAULT_REF)
+        # Replace the declared input in flake.nix with one whose URL query mentions `name`.
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {"acme/tools": _OTHER_REF}))
+        flake = output_dir / "flake.nix"
+        other_name = tap_input_name("acme/tools", _OTHER_REF)
+        flake.write_text(
+            flake.read_text().replace(
+                f'    {name} = {{ url = "{_DEFAULT_REF}"; flake = false; }};',
+                f'    {other_name} = {{ url = "git+https://example.com/repo?ref={name}"; flake = false; }};',
+            )
+        )
+
+        rebuild_taps_block(output_dir)
+
+        assert other_name in _block(output_dir)
+
+    def test_symlinked_and_git_nix_files_are_skipped(self, output_dir: Path, tmp_path: Path) -> None:
+        self._lose_sidecar(output_dir)
+        (output_dir / "hosts" / "darwin" / "hosta" / "homebrew-packages.nix").unlink()
+        (output_dir / "hosts" / "darwin" / "hosta" / "configuration.nix").write_text("{ }\n")
+        name = tap_input_name("acme/tools", _DEFAULT_REF)
+        outside = tmp_path / "outside.nix"
+        outside.write_text(f'{{ inputs, ... }}: {{ x = inputs."{name}"; }}\n')
+        (output_dir / "linked.nix").symlink_to(outside)
+        git_dir = output_dir / ".git"
+        git_dir.mkdir()
+        (git_dir / "ignored.nix").write_text(f'{{ inputs, ... }}: {{ x = inputs."{name}"; }}\n')
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
+
+        rebuild_taps_block(output_dir)
+
+        assert name not in _block(output_dir)
+
+    def test_commented_out_tap_reference_in_module_does_not_block_removal(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        name = tap_input_name("acme/tools", _DEFAULT_REF)
+        (output_dir / "hosts" / "darwin" / "hosta" / "homebrew-packages.nix").write_text(
+            f"script = ''\n  echo ''$HOME\n'';\n# {name}\n/* {name} */\nother = ''ok'';\n"
+        )
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
+
+        rebuild_taps_block(output_dir)
+
+        assert name not in _block(output_dir)
+
+    def test_dotted_tap_declaration_in_taps_block_is_still_protected(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        name = tap_input_name("acme/tools", _DEFAULT_REF)
+        flake = output_dir / "flake.nix"
+        flake.write_text(
+            flake.read_text().replace(
+                f'    {name} = {{ url = "{_DEFAULT_REF}"; flake = false; }};',
+                f'    {name}.url = "{_DEFAULT_REF}";\n    {name}.flake = false;',
+            )
+        )
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
+
+        with pytest.raises(ValueError, match=r"hosta.*\.mac2nix-meta\.json is missing"):
+            rebuild_taps_block(output_dir)
+
+    def test_multiple_missing_sidecars_use_plural_wording(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        hostc = output_dir / "hosts" / "darwin" / "hostc"
+        hostc.mkdir(parents=True)
+        (hostc / "configuration.nix").write_text("{ }\n")
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
+
+        with pytest.raises(ValueError, match=r"hosta.*hostc.*are missing -- restore them"):
+            rebuild_taps_block(output_dir)
+
+
 class TestHandEditWarning:
     @staticmethod
     def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -304,7 +426,7 @@ class TestWriteFailure:
         files_before = sorted(p.name for p in output_dir.iterdir())
 
         with (
-            patch.object(_flake_blocks.shutil, "copymode", side_effect=OSError("disk full")),
+            patch.object(_flake_blocks.os, "fsync", side_effect=OSError("disk full")),
             pytest.raises(OSError, match="disk full"),
         ):
             rebuild_taps_block(output_dir)
@@ -321,3 +443,79 @@ class TestWriteFailure:
 
         assert stat.S_IMODE(flake.stat().st_mode) == 0o640
         assert "flake = false" in flake.read_text()
+
+
+class TestReplaceFileAndSymlinks:
+    def test_refuse_symlinks_allows_regular_and_missing_paths_and_rejects_symlinks(self, tmp_path: Path) -> None:
+        regular = tmp_path / "regular.txt"
+        regular.write_text("ok")
+        missing = tmp_path / "missing.txt"
+        link = tmp_path / "link.txt"
+        link.symlink_to(regular)
+
+        refuse_symlinks(regular, missing)
+        with pytest.raises(ValueError, match="symlink"):
+            refuse_symlinks(regular, link)
+
+    def test_replace_file_creates_new_file_with_umask_mode(self, tmp_path: Path) -> None:
+        sibling = tmp_path / "sibling.nix"
+        sibling.write_bytes(b"")
+        target = tmp_path / "new.nix"
+        replace_file(target, b"{ }\n")
+
+        assert target.read_bytes() == b"{ }\n"
+        assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(sibling.stat().st_mode)
+
+    def test_replace_file_preserves_existing_mode(self, tmp_path: Path) -> None:
+        target = tmp_path / "existing.nix"
+        target.write_bytes(b"old")
+        target.chmod(0o640)
+
+        replace_file(target, b"new")
+
+        assert target.read_bytes() == b"new"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+    def test_replace_file_refuses_symlink_without_touching_target(self, tmp_path: Path) -> None:
+        outside = tmp_path / "outside.nix"
+        outside.write_bytes(b"keep")
+        link = tmp_path / "link.nix"
+        link.symlink_to(outside)
+
+        with pytest.raises(ValueError, match="symlink"):
+            replace_file(link, b"overwrite")
+
+        assert outside.read_bytes() == b"keep"
+        assert link.is_symlink()
+
+    def test_replace_file_failure_on_new_file_leaves_no_empty_target_or_temp(self, tmp_path: Path) -> None:
+        target = tmp_path / "new.nix"
+
+        with (
+            patch.object(_flake_blocks.os, "fsync", side_effect=OSError("disk full")),
+            pytest.raises(OSError, match="disk full"),
+        ):
+            replace_file(target, b"data")
+
+        assert not target.exists()
+        assert list(tmp_path.iterdir()) == []
+
+    def test_replace_file_refuses_symlink_appearing_before_replace(self, tmp_path: Path) -> None:
+        outside = tmp_path / "outside.nix"
+        outside.write_bytes(b"keep")
+        target = tmp_path / "target.nix"
+        real_fsync = _flake_blocks.os.fsync
+
+        def swap_to_symlink(fd: int) -> None:
+            real_fsync(fd)
+            target.symlink_to(outside)
+
+        with (
+            patch.object(_flake_blocks.os, "fsync", side_effect=swap_to_symlink),
+            pytest.raises(ValueError, match="symlink"),
+        ):
+            replace_file(target, b"overwrite")
+
+        assert outside.read_bytes() == b"keep"
+        assert target.is_symlink()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["outside.nix", "target.nix"]

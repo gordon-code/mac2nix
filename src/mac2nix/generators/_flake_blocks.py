@@ -14,7 +14,8 @@ import hashlib
 import json
 import logging
 import os
-import shutil
+import re
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -29,26 +30,84 @@ TAPS_META_KEY = "homebrew_taps"
 META_FILENAME = ".mac2nix-meta.json"
 STATE_FILENAME = ".mac2nix-state.json"
 
+# The names `tap_input_name()` makes.
+_TAP_INPUT = re.compile(r"\btap_[a-z0-9_-]+_[0-9a-f]{8}\b")
+# Declared input bindings in a comment-stripped TAPS block (not URL query/path segments).
+_DECLARED_TAP_INPUT = re.compile(rf'(?:^|[;\n])\s*"?({_TAP_INPUT.pattern})"?(?:\.[A-Za-z0-9_\'-]+)*\s*=')
+# Single-pass Nix string/comment scanner so `#` inside strings or `/* ... */` is never misparsed.
+_NIX_TOKEN = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r"|''(?:'''|''\$|''\\.|[^']|'(?!'))*''"
+    r"|/\*.*?\*/"
+    r"|#[^\n]*",
+    re.DOTALL,
+)
+_WALK_PRUNE_DIRS = frozenset({".git", ".direnv", ".venv", "node_modules", "result"})
 
-def write_atomic(path: Path, text: str) -> None:
+
+def strip_nix_comments(text: str) -> str:
+    """Remove Nix `#` and `/* ... */` comments while preserving string literals."""
+    return _NIX_TOKEN.sub(lambda m: " " if m.group(0).startswith(("#", "/*")) else m.group(0), text)
+
+
+def flake_hosts_block(flake_content: str) -> str:
+    """Return flake.nix's HOSTS block with Nix comments stripped."""
+    start, end = inner_span(flake_content, "HOSTS")
+    return strip_nix_comments(flake_content[start:end])
+
+
+def is_host_listed(hosts_block: str, hostname: str) -> bool:
+    """Return whether *hostname* appears as a `hostname = ...` binding in a comment-stripped HOSTS block."""
+    pattern = rf"(?<![A-Za-z0-9_'-])hostname\s*=\s*{re.escape(nix_string(hostname))}"
+    return re.search(pattern, hosts_block) is not None
+
+
+def _symlink_error(path: Path) -> str:
+    return f"{path} is a symlink, and mac2nix does not write through one -- replace it with a regular file"
+
+
+def refuse_symlinks(*paths: Path) -> None:
+    """Raise ValueError if one of *paths* is a symlink: writing through it would change a file elsewhere."""
+    for path in paths:
+        if path.is_symlink():
+            raise ValueError(_symlink_error(path))
+
+
+def replace_file(path: Path, data: bytes) -> None:
     """Replace *path* through a temporary file in its directory, keeping its mode.
 
     A full disk then fails the write and leaves the old file, not a truncated one.
+    Raises ValueError if *path* is a symlink.
     """
-    target = path.resolve()
-    target.touch(exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        umask = os.umask(0o022)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(_symlink_error(path))
+        mode = stat.S_IMODE(st.st_mode)
+
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     tmp = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        shutil.copymode(target, tmp)
-        tmp.replace(target)
+            os.fchmod(handle.fileno(), mode)
+        refuse_symlinks(path)
+        tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """`replace_file()` for text."""
+    replace_file(path, text.encode())
 
 
 def _markers(name: str) -> tuple[str, str]:
@@ -160,15 +219,86 @@ def _read_host_taps(output_dir: Path) -> set[tuple[str, str]]:
     return pins
 
 
+def _iter_nix_files(output_dir: Path) -> list[Path]:
+    """Return regular (non-symlink) `.nix` files under *output_dir*, pruning VCS and cache dirs."""
+    nix_files: list[Path] = []
+    for root, dirnames, filenames in os.walk(output_dir, followlinks=False):
+        root_path = Path(root)
+        dirnames[:] = sorted(d for d in dirnames if d not in _WALK_PRUNE_DIRS and not (root_path / d).is_symlink())
+        for name in sorted(filenames):
+            if not name.endswith(".nix"):
+                continue
+            path = root_path / name
+            if not path.is_symlink() and path.is_file():
+                nix_files.append(path)
+    return nix_files
+
+
+def _is_host_missing_sidecar(path: Path, hosts_block: str | None) -> bool:
+    """Whether *path* under `hosts/darwin/` looks like a host that lost its sidecar."""
+    if (path / META_FILENAME).exists():
+        return False
+    if hosts_block is not None and is_host_listed(hosts_block, path.name):
+        return True
+    return (path / "configuration.nix").exists() or (path / "homebrew-packages.nix").exists()
+
+
+def _check_no_used_input_is_lost(output_dir: Path, kept: set[str]) -> None:
+    """Raise ValueError if an input not in *kept* would go while a host without a sidecar may still use it.
+
+    Such a host's pins are unknown, and it can import any module in the repo. So every
+    module counts, except those of the hosts that have a sidecar.
+    """
+    content = (output_dir / "flake.nix").read_text()
+    start, end = inner_span(content, "TAPS")
+    taps_block = strip_nix_comments(content[start:end])
+    lost = set(_DECLARED_TAP_INPUT.findall(taps_block)) - kept
+    if not lost:
+        return
+
+    host_dirs = [
+        path for path in sorted((output_dir / "hosts" / "darwin").glob("*/")) if not path.is_symlink() and path.is_dir()
+    ]
+    try:
+        hosts_block: str | None = flake_hosts_block(content)
+    except ValueError:
+        hosts_block = None
+    unknown = [path for path in host_dirs if _is_host_missing_sidecar(path, hosts_block)]
+    if not unknown:
+        return
+
+    known_generated = {path / "homebrew-packages.nix" for path in host_dirs if (path / META_FILENAME).exists()}
+    for module in _iter_nix_files(output_dir):
+        if module == output_dir / "flake.nix" or module in known_generated:
+            continue
+        module_text = strip_nix_comments(module.read_text(errors="replace"))
+        if not lost.isdisjoint(_TAP_INPUT.findall(module_text)):
+            missing = ", ".join(str(path / META_FILENAME) for path in unknown)
+            if len(unknown) == 1:
+                detail = (
+                    f"{missing} is missing -- "
+                    "restore it (from git, say), or delete the host's directory if the host is gone"
+                )
+            else:
+                detail = (
+                    f"{missing} are missing -- "
+                    "restore them (from git, say), or delete each host's directory if the host is gone"
+                )
+            msg = f"{module} still uses taps pinned in flake.nix, but {detail}"
+            raise ValueError(msg)
+
+
 def rebuild_taps_block(output_dir: Path) -> None:
     """Rewrite flake.nix's TAPS block from the taps of every host's sidecar.
 
     A tap leaves the block when no host lists it. Every sidecar entry is
     validated before flake.nix is touched.
 
-    Raises ValueError for an unreadable sidecar, an invalid entry, or
-    markers that are missing, repeated or out of order.
+    Raises ValueError for an unreadable sidecar, an invalid entry, a missing
+    sidecar whose host may still use a tap, or markers that are missing, repeated
+    or out of order.
     """
     inputs = sorted((tap_input_name(tap, ref), ref) for tap, ref in _read_host_taps(output_dir))
     lines = "".join(f"    {name} = {{ url = {nix_string(ref)}; flake = false; }};\n" for name, ref in inputs)
+    _check_no_used_input_is_lost(output_dir, {name for name, _ref in inputs})
     splice_block(output_dir, "TAPS", lines + "    ", written_by="generate", warn_if_unrecorded=True)

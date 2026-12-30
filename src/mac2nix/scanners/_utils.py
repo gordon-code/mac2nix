@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 from xml.etree import ElementTree
+from xml.parsers.expat import ExpatError
 
 logger = logging.getLogger(__name__)
 
@@ -519,6 +520,19 @@ def run_command(
         return None
 
 
+# What plistlib raises for bad content. Broken XML escapes as ExpatError, a malformed
+# <date> as AttributeError, and an unknown XML encoding as LookupError.
+PLIST_PARSE_ERRORS = (
+    plistlib.InvalidFileException,
+    ExpatError,
+    ValueError,
+    TypeError,
+    OverflowError,
+    AttributeError,
+    LookupError,
+)
+
+
 def read_plist_safe(path: Path) -> dict[str, Any] | list[Any] | None:
     """Read a plist file safely, returning None on failure.
 
@@ -539,9 +553,9 @@ def read_plist_safe(path: Path) -> dict[str, Any] | list[Any] | None:
         else:
             logger.warning("Permission denied reading plist (root-only, not a Full Disk Access issue): %s", path)
         return None
-    except (plistlib.InvalidFileException, ValueError, OverflowError):
+    except PLIST_PARSE_ERRORS:
         # plistlib can't handle NeXTStep-format plists, some newer binary plist
-        # variants, or dates like year 0.  Fall back to plutil XML conversion.
+        # variants, broken XML, or dates like year 0.  Fall back to plutil XML conversion.
         data = _read_plist_via_plutil(path)
         if data is None:
             logger.debug("Skipping unreadable plist: %s", path)
@@ -565,7 +579,8 @@ def _read_plist_via_plutil(path: Path) -> dict[str, Any] | list[Any] | None:
 
     try:
         root = ElementTree.fromstring(result.stdout)  # noqa: S314
-    except ElementTree.ParseError:
+    except ElementTree.ParseError as exc:
+        logger.warning("Skipping unreadable plist %s: plutil output is not valid XML (%s)", path, exc)
         return None
 
     top_dict = root.find("dict")
@@ -576,6 +591,7 @@ def _read_plist_via_plutil(path: Path) -> dict[str, Any] | list[Any] | None:
     if top_array is not None:
         return [_parse_xml_value(child) for child in top_array]
 
+    logger.warning("Skipping unreadable plist %s: plutil output has no top-level dict or array", path)
     return None
 
 

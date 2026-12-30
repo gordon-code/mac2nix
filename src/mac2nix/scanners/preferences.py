@@ -7,7 +7,7 @@ import plistlib
 from pathlib import Path
 
 from mac2nix.models.preferences import PreferencesDomain, PreferencesResult, PreferenceValue
-from mac2nix.scanners._utils import read_plist_safe, run_command, sanitize_plist_values
+from mac2nix.scanners._utils import PLIST_PARSE_ERRORS, read_plist_safe, run_command, sanitize_plist_values
 from mac2nix.scanners.base import BaseScannerPlugin, register
 
 logger = logging.getLogger(__name__)
@@ -105,7 +105,8 @@ class PreferencesScanner(BaseScannerPlugin):
             return None
         try:
             data = plistlib.loads(result.stdout.encode())
-        except (plistlib.InvalidFileException, ValueError, KeyError, OverflowError, AttributeError):
+        except PLIST_PARSE_ERRORS as exc:
+            logger.warning("Skipping unreadable cfprefsd domain %s: %s", domain_name, exc)
             return None
         if not isinstance(data, dict):
             return None

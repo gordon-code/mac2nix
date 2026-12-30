@@ -17,10 +17,13 @@ from typing import Any
 
 from mac2nix.generators._flake_blocks import (
     META_FILENAME,
+    STATE_FILENAME,
     TAPS_META_KEY,
     has_taps_markers,
     inner_span,
     rebuild_taps_block,
+    refuse_symlinks,
+    replace_file,
     write_atomic,
 )
 from mac2nix.generators.homebrew import HomebrewGeneratorOutput, generate_homebrew, is_valid_package_name
@@ -89,6 +92,29 @@ _GENERATED_IMPORT_FILES: list[tuple[str, str, str]] = [
 ]
 
 
+def _refuse_symlinks(*paths: Path) -> None:
+    try:
+        refuse_symlinks(*paths)
+    except ValueError as exc:
+        raise GenerateError(str(exc)) from exc
+
+
+def _write_generated(path: Path, data: str | bytes) -> None:
+    """Replace the generated file *path*; raises GenerateError if it is a symlink."""
+    try:
+        replace_file(path, data.encode() if isinstance(data, str) else data)
+    except ValueError as exc:
+        raise GenerateError(str(exc)) from exc
+
+
+def _write_meta(path: Path, text: str) -> None:
+    """Replace the host sidecar *path* atomically; raises GenerateError if it is a symlink."""
+    try:
+        write_atomic(path, text)
+    except ValueError as exc:
+        raise GenerateError(str(exc)) from exc
+
+
 def _read_host_meta(host_dir: Path) -> dict[str, Any]:
     return json.loads((host_dir / META_FILENAME).read_text())
 
@@ -116,7 +142,7 @@ def _store_host_imports_hash(host_dir: Path, inner: str) -> None:
     except (OSError, json.JSONDecodeError):
         return
     meta["generate_imports_hash"] = hashlib.sha256(inner.encode()).hexdigest()
-    write_atomic(host_dir / META_FILENAME, json.dumps(meta, indent=2))
+    _write_meta(host_dir / META_FILENAME, json.dumps(meta, indent=2))
 
 
 def _write_wallpaper_asset(host_dir: Path, asset: WallpaperAsset) -> None:
@@ -130,6 +156,7 @@ def _write_wallpaper_asset(host_dir: Path, asset: WallpaperAsset) -> None:
     existing never-deletes-stale-files behavior for `.nix` outputs.
     """
     dest = host_dir / "assets" / asset.filename
+    _refuse_symlinks(dest.parent, dest)
 
     try:
         meta: dict[str, Any] | None = _read_host_meta(host_dir)
@@ -150,12 +177,12 @@ def _write_wallpaper_asset(host_dir: Path, asset: WallpaperAsset) -> None:
             return
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(asset.data)
+    _write_generated(dest, asset.data)
 
     if meta is not None:
         meta["wallpaper_asset_filename"] = asset.filename
         meta["wallpaper_asset_hash"] = hashlib.sha256(asset.data).hexdigest()
-        write_atomic(host_dir / META_FILENAME, json.dumps(meta, indent=2))
+        _write_meta(host_dir / META_FILENAME, json.dumps(meta, indent=2))
 
 
 def _regenerate_host_imports(output_dir: Path, hostname: str) -> None:
@@ -197,7 +224,7 @@ def _regenerate_host_imports(output_dir: Path, hostname: str) -> None:
 
     _warn_if_host_imports_hand_edited(host_dir, old_inner)
 
-    config_path.write_text(content[:inner_start] + new_inner + content[inner_end:])
+    _write_generated(config_path, content[:inner_start] + new_inner + content[inner_end:])
     _store_host_imports_hash(host_dir, new_inner)
 
 
@@ -275,6 +302,10 @@ def _write_homebrew(homebrew: HomebrewState, output_dir: Path, host_dir: Path) -
     file fails, flake.nix keeps the new taps while the sidecar is restored, and the
     next run rebuilds the block from the sidecars.
     """
+    packages_path, moved_path = (host_dir / name for name in _HOMEBREW_FILES)
+    report_path = host_dir / _HOMEBREW_REPORT_FILENAME
+    _refuse_symlinks(packages_path, moved_path, report_path, output_dir / "flake.nix", output_dir / STATE_FILENAME)
+
     meta_path = host_dir / META_FILENAME
     msg = f"cannot read {meta_path}"
     try:
@@ -290,18 +321,18 @@ def _write_homebrew(homebrew: HomebrewState, output_dir: Path, host_dir: Path) -
 
     meta[TAPS_META_KEY] = output.taps
     meta[MIGRATED_META_KEY] = output.migrated_formulae
-    write_atomic(meta_path, json.dumps(meta, indent=2))
+    _write_meta(meta_path, json.dumps(meta, indent=2))
     try:
         rebuild_taps_block(output_dir)
     except Exception as exc:
-        write_atomic(meta_path, before)
+        _write_meta(meta_path, before)
         if isinstance(exc, ValueError):
             raise GenerateError(str(exc)) from exc
         raise
 
-    (host_dir / "homebrew-packages.nix").write_text(output.darwin_module)
-    (host_dir / "packages.nix").write_text(output.home_manager_packages)
-    (host_dir / _HOMEBREW_REPORT_FILENAME).write_text(json.dumps(output.audit_manifest, indent=2) + "\n")
+    _write_generated(packages_path, output.darwin_module)
+    _write_generated(moved_path, output.home_manager_packages)
+    _write_generated(report_path, json.dumps(output.audit_manifest, indent=2) + "\n")
     return output
 
 
@@ -319,8 +350,12 @@ def generate_all(system_state: SystemState, output_dir: Path, hostname: str, dom
     domain's output again. The homebrew domain is the exception: it checks and
     writes its taps (this host's sidecar and flake.nix's TAPS block) before any
     of its files, and puts the sidecar back if flake.nix cannot take them.
-    It raises :exc:`GenerateError` for an unreadable sidecar or a bad pin; the
+    It raises :exc:`GenerateError` for an unreadable sidecar or a bad pin, or if
+    another host's sidecar is missing while that host may still use a tap; the
     taps block can change what every host in the flake resolves.
+
+    A path to be written that is a symlink is a :exc:`GenerateError` too: its
+    target is never changed.
 
     Not safe for concurrent invocations against the same *hostname* --
     its read-modify-write cycle on configuration.nix/.mac2nix-meta.json
@@ -331,6 +366,9 @@ def generate_all(system_state: SystemState, output_dir: Path, hostname: str, dom
     if not host_dir.exists():
         msg = f"host {hostname!r} is not registered under {output_dir} — run `mac2nix add-host` first"
         raise GenerateError(msg)
+    _refuse_symlinks(
+        output_dir / "hosts", host_dir.parent, host_dir, host_dir / "configuration.nix", host_dir / META_FILENAME
+    )
 
     ran: set[str] = set()
     skipped: dict[str, str] = {}
@@ -338,7 +376,7 @@ def generate_all(system_state: SystemState, output_dir: Path, hostname: str, dom
     if "preferences" in domains:
         if system_state.preferences is not None and system_state.system is not None:
             generated = generate_preferences(system_state)
-            (host_dir / "preferences.nix").write_text(generated.rendered)
+            _write_generated(host_dir / "preferences.nix", generated.rendered)
             if generated.asset is not None:
                 _write_wallpaper_asset(host_dir, generated.asset)
             ran.add("preferences")
@@ -366,7 +404,7 @@ def generate_all(system_state: SystemState, output_dir: Path, hostname: str, dom
             skipped["shell"] = "no fish configuration was found in the scan"
         else:
             shell_result = generate_shell(shell)
-            (host_dir / "shell.nix").write_text(shell_result.rendered)
+            _write_generated(host_dir / "shell.nix", shell_result.rendered)
             ran.add("shell")
         if "shell" in skipped and (host_dir / "shell.nix").exists():
             skipped["shell"] += "; the shell.nix from an earlier run is still imported"

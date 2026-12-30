@@ -1030,3 +1030,141 @@ class TestGenerateAllHomebrewMovedEarlier:
         )
         assert "by hand" not in generate_all(older, output_dir, "myhost", {"homebrew"}).skipped["homebrew"]
         assert "by hand" in generate_all(_brew_state(), output_dir, "myhost", {"homebrew"}).skipped["homebrew"]
+
+
+class TestGenerateAllSymlinks:
+    """A generated file that is a symlink is refused, so its target is never overwritten."""
+
+    @staticmethod
+    def _state() -> SystemState:
+        state = _full_state()
+        state.shell = _fish_shell()
+        state.homebrew = HomebrewState(taps=["acme/tools"], tap_urls={}, formulae=_formulae("node", "pyenv"))
+        return state
+
+    @pytest.mark.parametrize("name", ["preferences.nix", "shell.nix", *_HOMEBREW_FILES, "configuration.nix", _META])
+    def test_a_symlinked_host_file_is_refused(self, tmp_path: Path, name: str) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        path = host_dir / name
+        outside = tmp_path / "outside"
+        outside.write_text(path.read_text() if path.exists() else "unrelated")
+        path.unlink(missing_ok=True)
+        path.symlink_to(outside)
+        before = outside.read_text()
+
+        with pytest.raises(GenerateError, match="symlink"):
+            generate_all(self._state(), output_dir, "myhost", {"preferences", "shell", "homebrew"})
+
+        assert outside.read_text() == before
+        assert path.is_symlink()
+
+    @pytest.mark.parametrize("name", [*_HOMEBREW_FILES, "../../../flake.nix", "../../../.mac2nix-state.json"])
+    def test_a_symlink_stops_homebrew_before_it_changes_anything(self, tmp_path: Path, name: str) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        path = host_dir / name
+        outside = tmp_path / "outside"
+        outside.write_text(path.read_text() if path.exists() else "unrelated")
+        path.unlink(missing_ok=True)
+        path.symlink_to(outside)
+        before = _snapshot(output_dir)
+
+        with pytest.raises(GenerateError, match="symlink"):
+            generate_all(self._state(), output_dir, "myhost", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+
+    def test_a_dangling_symlink_is_refused(self, tmp_path: Path) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        outside = tmp_path / "outside"
+        (host_dir / "preferences.nix").symlink_to(outside)
+
+        with pytest.raises(GenerateError, match="symlink"):
+            generate_all(_full_state(), output_dir, "myhost", {"preferences"})
+
+        assert not outside.exists()
+
+    @pytest.mark.parametrize("rel", ["hosts", "hosts/darwin", "hosts/darwin/myhost"])
+    def test_a_host_directory_that_is_a_symlink_is_refused(self, tmp_path: Path, rel: str) -> None:
+        output_dir, [_host_dir] = _repo(tmp_path, "myhost")
+        target_dir = output_dir / rel
+        outside = tmp_path / "outside"
+        target_dir.rename(outside)
+        target_dir.symlink_to(outside)
+        before = _snapshot(outside)
+
+        with pytest.raises(GenerateError, match="symlink"):
+            generate_all(_full_state(), output_dir, "myhost", {"preferences"})
+
+        assert _snapshot(outside) == before
+
+    @pytest.mark.parametrize("linked", ["assets", "assets/wallpaper.jpg"])
+    def test_a_symlinked_wallpaper_asset_is_refused(self, tmp_path: Path, linked: str) -> None:
+        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+        source = tmp_path / "home" / "Pictures" / "sunset.jpg"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(_JPEG_MAGIC)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "wallpaper.jpg").write_bytes(b"unrelated")
+        link = host_dir / linked
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(outside if linked == "assets" else outside / "wallpaper.jpg")
+
+        with (
+            patch("mac2nix.generators.preferences.Path.home", return_value=tmp_path / "home"),
+            pytest.raises(GenerateError, match="symlink"),
+        ):
+            generate_all(_state_with_wallpaper(source), output_dir, "myhost", {"preferences"})
+
+        assert (outside / "wallpaper.jpg").read_bytes() == b"unrelated"
+
+
+class TestGenerateAllMissingSidecar:
+    def test_homebrew_stops_when_another_host_lost_its_sidecar(self, tmp_path: Path) -> None:
+        output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
+        (dir_a / _META).unlink()
+        before = _snapshot(output_dir)
+
+        with pytest.raises(GenerateError, match="hosta"):
+            generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+
+    def test_homebrew_stops_when_a_new_tap_url_only_mentions_the_lost_input(self, tmp_path: Path) -> None:
+        output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
+        (dir_a / _META).unlink()
+        before = _snapshot(output_dir)
+        url = f"https://git.example.com/x/{tap_input_name('acme/tools', 'github:acme/homebrew-tools')}"
+        state = _brew_state(taps=["other/tap"], tap_urls={"other/tap": url}, formulae=_formulae("pyenv"))
+
+        with pytest.raises(GenerateError, match="hosta"):
+            generate_all(state, output_dir, "hostb", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+
+    @pytest.mark.parametrize("module", ["brew-local.nix", "brew/local.nix", "../../../modules/darwin/brew-local.nix"])
+    def test_homebrew_stops_when_the_lost_input_is_used_by_another_module(self, tmp_path: Path, module: str) -> None:
+        output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
+        (dir_a / module).parent.mkdir(exist_ok=True)
+        (dir_a / "homebrew-packages.nix").rename(dir_a / module)
+        config = dir_a / "configuration.nix"
+        config.write_text(config.read_text().replace("./homebrew-packages.nix", f"./{module}"))
+        (dir_a / _META).unlink()
+        before = _snapshot(output_dir)
+
+        with pytest.raises(GenerateError, match="hosta"):
+            generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+
+    def test_an_unused_tap_still_leaves_the_flake_when_a_sidecar_is_missing(self, tmp_path: Path) -> None:
+        output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
+        (dir_a / _META).unlink()
+
+        generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
+
+        assert "tap_acme_tools" not in _flake_inputs(output_dir)

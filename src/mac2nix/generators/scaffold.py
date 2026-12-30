@@ -19,7 +19,15 @@ import yaml
 
 from mac2nix.generators import Mac2NixError
 from mac2nix.generators._flake_blocks import META_FILENAME as _META_FILENAME
-from mac2nix.generators._flake_blocks import STATE_FILENAME, inner_span, splice_block, write_atomic
+from mac2nix.generators._flake_blocks import (
+    STATE_FILENAME,
+    flake_hosts_block,
+    inner_span,
+    is_host_listed,
+    refuse_symlinks,
+    splice_block,
+    write_atomic,
+)
 from mac2nix.generators._nix_render import nix_string
 
 logger = logging.getLogger(__name__)
@@ -40,6 +48,9 @@ def has_hosts_sentinels(flake_content: str) -> bool:
 
 
 _META_KEYS = ("hostname", "username", "system", "age_public_key")
+
+# The files add_host() rewrites for all hosts.
+_SHARED_FILES = ("flake.nix", ".sops.yaml", STATE_FILENAME)
 
 _TEMPLATES_ROOT = ("templates", "scaffold")
 
@@ -180,6 +191,24 @@ def _parse_age_public_key(key_path: Path) -> str:
 
 
 def _load_all_host_metadata(output_dir: Path) -> list[dict[str, Any]]:
+    """Read every host's sidecar.
+
+    Raises ScaffoldError for an unusable one, and for a host that flake.nix lists and that
+    has a directory but no sidecar: regenerating without it would drop the host.
+    """
+    flake_content = (output_dir / "flake.nix").read_text()
+    try:
+        hosts_block = flake_hosts_block(flake_content)
+    except ValueError as exc:
+        raise ScaffoldError(str(exc)) from exc
+    for host_dir in sorted((output_dir / "hosts" / "darwin").glob("*/")):
+        if is_host_listed(hosts_block, host_dir.name) and not (host_dir / _META_FILENAME).exists():
+            msg = (
+                f"host {host_dir.name!r} is registered in flake.nix, but {host_dir / _META_FILENAME} is missing — "
+                "restore it (from git, say), or delete the host's directory if the host is gone"
+            )
+            raise ScaffoldError(msg)
+
     meta_paths = sorted((output_dir / "hosts" / "darwin").glob(f"*/{_META_FILENAME}"))
     metas = []
     for path in meta_paths:
@@ -232,7 +261,10 @@ def _regenerate_sops_yaml(output_dir: Path, metas: list[dict[str, Any]]) -> None
     ]
 
     sops_path = output_dir / ".sops.yaml"
-    sops_path.write_text(yaml.safe_dump({"creation_rules": creation_rules}, sort_keys=False))
+    try:
+        write_atomic(sops_path, yaml.safe_dump({"creation_rules": creation_rules}, sort_keys=False))
+    except ValueError as exc:
+        raise ScaffoldError(str(exc)) from exc
 
     _verify_sops_yaml(sops_path, metas)
 
@@ -291,6 +323,10 @@ def _create_host_secrets_file(output_dir: Path, hostname: str, age_key_path: Pat
     overwritten (FileExistsError).
     """
     secrets_path = output_dir / "secrets" / f"{hostname}.yaml"
+    try:
+        refuse_symlinks(output_dir / "secrets", secrets_path)
+    except ValueError as exc:
+        raise ScaffoldError(str(exc)) from exc
     env = {**os.environ, "SOPS_AGE_KEY_FILE": str(age_key_path)}
 
     _write_new_file(secrets_path, yaml.safe_dump({"_mac2nix_smoke_test": "placeholder"}), created)
@@ -301,8 +337,19 @@ def _create_host_secrets_file(output_dir: Path, hostname: str, age_key_path: Pat
         msg = f"sops decrypt round-trip for {secrets_path} did not return the expected smoke-test key"
         raise ScaffoldError(msg)
 
-    secrets_path.write_text(yaml.safe_dump({}))
+    try:
+        write_atomic(secrets_path, yaml.safe_dump({}))
+    except ValueError as exc:
+        raise ScaffoldError(str(exc)) from exc
     _run_sops(["sops", "--encrypt", "--in-place", str(secrets_path)], output_dir, env, "final empty-document encrypt")
+
+
+def _is_own_key(key_path: Path, fingerprint: str) -> bool:
+    """Whether the key at *key_path* is the one this call generated; if not, it is not ours to delete."""
+    try:
+        return _parse_age_public_key(key_path) == fingerprint
+    except (OSError, ValueError, ScaffoldError):
+        return False
 
 
 def _roll_back(created: list[Path], shared_before: dict[Path, str | None]) -> None:
@@ -351,6 +398,13 @@ def _check_framework(output_dir: Path) -> None:
         raise ScaffoldError(msg)
     try:
         inner_span(flake_content, "HOSTS")
+        refuse_symlinks(
+            *(output_dir / name for name in _SHARED_FILES),
+            output_dir / "hosts",
+            output_dir / "hosts" / "darwin",
+            output_dir / "users",
+            output_dir / "secrets",
+        )
     except ValueError as exc:
         raise ScaffoldError(str(exc)) from exc
     _load_all_host_metadata(output_dir)
@@ -422,6 +476,8 @@ def add_host(
     user_file = output_dir / "users" / f"{username}.nix"
     created: list[Path] = []
     shared_before: dict[Path, str | None] = {}
+    key_path = _age_key_path(username)
+    fingerprint: str | None = None
 
     try:
         host_dir.mkdir(parents=True)
@@ -433,13 +489,11 @@ def add_host(
             user_config = _render_placeholders(_read_template("users", "user.nix"), hostname, username)
             _write_new_file(user_file, user_config, created)
 
-        key_path = _age_key_path(username)
         if key_path.resolve().is_relative_to(output_dir.resolve()):
             msg = f"refusing to generate an age key inside {output_dir} — keys must live outside the framework repo"
             raise ScaffoldError(msg)
 
         fingerprint = generate_age_key(username)
-        created.append(key_path)
 
         if not confirm_backup(fingerprint):
             msg = "age key backup not confirmed — aborting before flake/sops regeneration"
@@ -448,7 +502,7 @@ def add_host(
         meta = {"hostname": hostname, "username": username, "system": system, "age_public_key": fingerprint}
         _write_new_file(host_dir / _META_FILENAME, json.dumps(meta, indent=2), created)
 
-        for name in ("flake.nix", ".sops.yaml", STATE_FILENAME):
+        for name in _SHARED_FILES:
             path = output_dir / name
             shared_before[path] = path.read_text() if path.exists() else None
         metas = _load_all_host_metadata(output_dir)
@@ -456,6 +510,8 @@ def add_host(
         _regenerate_sops_yaml(output_dir, metas)
         _create_host_secrets_file(output_dir, hostname, key_path, created)
     except BaseException:  # Ctrl-C too, or the next run would find a half-registered host
+        if fingerprint is not None and _is_own_key(key_path, fingerprint):
+            created.append(key_path)
         _roll_back(created, shared_before)
         raise
 

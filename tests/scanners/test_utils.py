@@ -21,6 +21,12 @@ from mac2nix.scanners._utils import (
     sanitize_plist_values,
 )
 
+_BROKEN_XML_PLISTS = {
+    "truncated": '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key>',
+    "bad-date": '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><date>soon</date></plist>',
+    "unknown-encoding": '<?xml version="1.0" encoding="made-up"?><plist version="1.0"></plist>',
+}
+
 
 class TestRunCommand:
     def test_run_command_success(self) -> None:
@@ -131,6 +137,62 @@ class TestReadPlistSafe:
         result = read_plist_safe(bad_file)
 
         assert result is None
+
+    @pytest.mark.parametrize("body", _BROKEN_XML_PLISTS.values(), ids=_BROKEN_XML_PLISTS)
+    def test_read_plist_safe_broken_xml(self, tmp_path: Path, body: str) -> None:
+        bad_file = tmp_path / "broken.plist"
+        bad_file.write_text(body)
+
+        with patch("mac2nix.scanners._utils.run_command", return_value=None) as mock_run:
+            assert read_plist_safe(bad_file) is None
+
+        mock_run.assert_called_once_with(["plutil", "-convert", "xml1", "-o", "-", str(bad_file)])
+
+    def test_read_plist_safe_type_error_uses_plutil_fallback(self, tmp_path: Path) -> None:
+        plist_file = tmp_path / "odd.plist"
+        plist_file.write_text("placeholder")
+        converted = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<plist version="1.0"><dict><key>k</key><string>v</string></dict></plist>'
+        )
+
+        with (
+            patch("mac2nix.scanners._utils.plistlib.load", side_effect=TypeError("bad type")),
+            patch(
+                "mac2nix.scanners._utils.run_command",
+                return_value=subprocess.CompletedProcess(args=["plutil"], returncode=0, stdout=converted, stderr=""),
+            ) as mock_run,
+        ):
+            result = read_plist_safe(plist_file)
+
+        assert result == {"k": "v"}
+        mock_run.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("stdout", "expected_fragment"),
+        [
+            ("<not xml", "not valid XML"),
+            ('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><string>hi</string></plist>', "no top-level"),
+        ],
+        ids=["invalid-xml", "no-dict-or-array"],
+    )
+    def test_read_plist_safe_logs_warning_when_plutil_returns_unusable_xml(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, stdout: str, expected_fragment: str
+    ) -> None:
+        bad_file = tmp_path / "broken.plist"
+        bad_file.write_text(_BROKEN_XML_PLISTS["truncated"])
+
+        with (
+            patch(
+                "mac2nix.scanners._utils.run_command",
+                return_value=subprocess.CompletedProcess(args=["plutil"], returncode=0, stdout=stdout, stderr=""),
+            ),
+            caplog.at_level(logging.WARNING, logger="mac2nix.scanners._utils"),
+        ):
+            assert read_plist_safe(bad_file) is None
+
+        assert "Skipping unreadable plist" in caplog.text
+        assert expected_fragment in caplog.text
 
     def test_read_plist_safe_missing(self, tmp_path: Path) -> None:
         missing = tmp_path / "nonexistent.plist"
@@ -324,6 +386,18 @@ class TestReadLaunchdPlists:
 
         assert len(results) == 1
         assert results[0][2]["Label"] == "com.test.good"
+
+    def test_a_truncated_xml_plist_does_not_stop_the_others(self, tmp_path: Path) -> None:
+        (tmp_path / "a-broken.plist").write_text(_BROKEN_XML_PLISTS["truncated"])
+        (tmp_path / "good.plist").write_bytes(plistlib.dumps({"Label": "com.test.good"}))
+
+        with (
+            patch("mac2nix.scanners._utils.LAUNCHD_DIRS", [(tmp_path, "user")]),
+            patch("mac2nix.scanners._utils.run_command", return_value=None),
+        ):
+            results = read_launchd_plists()
+
+        assert [data["Label"] for _path, _source, data in results] == ["com.test.good"]
 
     def test_multiple_dirs(self, tmp_path: Path) -> None:
         user_dir = tmp_path / "UserAgents"
