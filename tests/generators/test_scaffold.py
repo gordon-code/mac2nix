@@ -232,7 +232,9 @@ def _snapshot(root: Path) -> dict[str, str]:
 
 def test_mocked_crypto_never_resolves_a_real_age_key_path() -> None:
     with _mocked_crypto():
-        assert not scaffold._age_key_path("alice").is_relative_to("/Users")
+        resolved = scaffold._age_key_path("alice")
+        assert not resolved.is_relative_to("/Users")
+        assert not resolved.is_relative_to(Path.home())
 
 
 class TestAddHostFiles:

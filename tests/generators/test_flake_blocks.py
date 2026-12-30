@@ -443,11 +443,13 @@ class TestReplaceFileAndSymlinks:
             refuse_symlinks(regular, link)
 
     def test_replace_file_creates_new_file_with_umask_mode(self, tmp_path: Path) -> None:
+        sibling = tmp_path / "sibling.nix"
+        sibling.write_bytes(b"")
         target = tmp_path / "new.nix"
         replace_file(target, b"{ }\n")
 
         assert target.read_bytes() == b"{ }\n"
-        assert stat.S_IMODE(target.stat().st_mode) != 0o600
+        assert stat.S_IMODE(target.stat().st_mode) == stat.S_IMODE(sibling.stat().st_mode)
 
     def test_replace_file_preserves_existing_mode(self, tmp_path: Path) -> None:
         target = tmp_path / "existing.nix"
@@ -482,3 +484,23 @@ class TestReplaceFileAndSymlinks:
 
         assert not target.exists()
         assert list(tmp_path.iterdir()) == []
+
+    def test_replace_file_refuses_symlink_appearing_before_replace(self, tmp_path: Path) -> None:
+        outside = tmp_path / "outside.nix"
+        outside.write_bytes(b"keep")
+        target = tmp_path / "target.nix"
+        real_fsync = _flake_blocks.os.fsync
+
+        def swap_to_symlink(fd: int) -> None:
+            real_fsync(fd)
+            target.symlink_to(outside)
+
+        with (
+            patch.object(_flake_blocks.os, "fsync", side_effect=swap_to_symlink),
+            pytest.raises(ValueError, match="symlink"),
+        ):
+            replace_file(target, b"overwrite")
+
+        assert outside.read_bytes() == b"keep"
+        assert target.is_symlink()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["outside.nix", "target.nix"]

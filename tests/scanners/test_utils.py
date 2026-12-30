@@ -168,8 +168,16 @@ class TestReadPlistSafe:
         assert result == {"k": "v"}
         mock_run.assert_called_once()
 
-    def test_read_plist_safe_logs_warning_when_plutil_returns_unparseable_xml(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    @pytest.mark.parametrize(
+        ("stdout", "expected_fragment"),
+        [
+            ("<not xml", "not valid XML"),
+            ('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><string>hi</string></plist>', "no top-level"),
+        ],
+        ids=["invalid-xml", "no-dict-or-array"],
+    )
+    def test_read_plist_safe_logs_warning_when_plutil_returns_unusable_xml(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, stdout: str, expected_fragment: str
     ) -> None:
         bad_file = tmp_path / "broken.plist"
         bad_file.write_text(_BROKEN_XML_PLISTS["truncated"])
@@ -177,13 +185,14 @@ class TestReadPlistSafe:
         with (
             patch(
                 "mac2nix.scanners._utils.run_command",
-                return_value=subprocess.CompletedProcess(args=["plutil"], returncode=0, stdout="<not xml", stderr=""),
+                return_value=subprocess.CompletedProcess(args=["plutil"], returncode=0, stdout=stdout, stderr=""),
             ),
             caplog.at_level(logging.WARNING, logger="mac2nix.scanners._utils"),
         ):
             assert read_plist_safe(bad_file) is None
 
         assert "Skipping unreadable plist" in caplog.text
+        assert expected_fragment in caplog.text
 
     def test_read_plist_safe_missing(self, tmp_path: Path) -> None:
         missing = tmp_path / "nonexistent.plist"
