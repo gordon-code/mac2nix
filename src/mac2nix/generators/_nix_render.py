@@ -10,11 +10,21 @@ import jinja2
 
 _BARE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_'-]*$")
 
+# Nix rejects these words as unquoted attribute names.
+_NIX_KEYWORDS = frozenset({"assert", "else", "if", "in", "inherit", "let", "rec", "then", "with"})
+
 
 def nix_string(s: str) -> str:
     """Render a Python string as a double-quoted Nix string literal."""
     escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("${", "\\${")
     return f'"{escaped}"'
+
+
+def _nix_attr_name(name: str) -> str:
+    """Render an attribute name, quoting it unless Nix accepts it bare."""
+    if _BARE_KEY_RE.match(name) and name not in _NIX_KEYWORDS:
+        return name
+    return nix_string(name)
 
 
 def python_to_nix(value: Any) -> str:
@@ -36,10 +46,7 @@ def python_to_nix(value: Any) -> str:
     if isinstance(value, list):
         return "[ " + " ".join(python_to_nix(v) for v in value) + " ]"
     if isinstance(value, dict):
-        items = " ".join(
-            f"{key if _BARE_KEY_RE.match(key) else nix_string(key)} = {python_to_nix(val)};"
-            for key, val in value.items()
-        )
+        items = " ".join(f"{_nix_attr_name(key)} = {python_to_nix(val)};" for key, val in value.items())
         return "{ " + items + " }"
     msg = f"cannot render {type(value).__name__!r} as a Nix literal"
     raise TypeError(msg)

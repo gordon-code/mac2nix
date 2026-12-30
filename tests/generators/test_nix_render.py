@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -38,6 +39,7 @@ _DQUOTE = chr(34)
         ({"key": "value"}, '{ key = "value"; }'),
         ({"outer": {"inner": 1}}, "{ outer = { inner = 1; }; }"),
         ({"has space": 1}, '{ "has space" = 1; }'),
+        ({"replace": "omw", "with": "On my way!"}, '{ replace = "omw"; "with" = "On my way!"; }'),
     ],
     ids=[
         "bool_true",
@@ -50,10 +52,30 @@ _DQUOTE = chr(34)
         "dict_bare_key",
         "nested_dict",
         "dict_key_needs_quoting",
+        "dict_key_is_nix_keyword",
     ],
 )
 def test_python_to_nix(value: Any, expected: str) -> None:
     assert python_to_nix(value) == expected
+
+
+@pytest.mark.nix
+def test_python_to_nix_keyword_keys_survive_real_nix_evaluation() -> None:
+    """Every Nix keyword, and names that only look like one, must round-trip as an attribute name."""
+    if shutil.which("nix-instantiate") is None:
+        pytest.skip("nix-instantiate not on PATH")
+    keywords = ["assert", "else", "if", "in", "inherit", "let", "rec", "then", "with"]
+    value = dict.fromkeys([*keywords, "or", "true", "null", "within"], 1)
+
+    result = subprocess.run(  # noqa: S603
+        ["nix-instantiate", "--eval", "--strict", "--json", "-E", python_to_nix(value)],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == value
 
 
 def test_python_to_nix_raises_typeerror_for_unsupported_type() -> None:
