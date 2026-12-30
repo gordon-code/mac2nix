@@ -13,14 +13,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mac2nix.generators._nix_render import nix_post_activation_script, nix_string, render_template
+from mac2nix.generators._nix_render import (
+    NIX_INT_MAX,
+    nix_post_activation_script,
+    nix_string,
+    python_to_nix,
+    render_template,
+)
 from mac2nix.mappings.classifier import (
     ClassificationResult,
     ClassificationTier,
     classify_preference,
     classify_system_setting,
     classify_wallpaper,
+    is_binary_sentinel,
 )
+from mac2nix.mappings.defaults_to_nix import coerce_to_nix_type
 from mac2nix.models.preferences import PreferencesDomain
 from mac2nix.models.system_state import SystemState
 
@@ -274,9 +282,17 @@ def _coerce_promoted_power_setting_value(value: Any) -> int | None:
     doesn't cleanly coerce is never passed through as a raw scanned string
     -- the caller falls back to the manual-report path instead.
     """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            coerced = int(value)
+        except ValueError:
+            return None
+        return coerced if 0 <= coerced <= NIX_INT_MAX else None
     try:
-        coerced = int(value)
-    except (TypeError, ValueError):
+        coerced = coerce_to_nix_type("int", value)
+    except ValueError:
         return None
     return coerced if coerced >= 0 else None
 
@@ -514,12 +530,59 @@ def _build_wallpaper_activation_script(wallpaper_path_nix_expr: str) -> str:
 
 def _coerce_power_native_value(nix_path: str, value: Any) -> Any:
     if nix_path in _POWER_SLEEP_NIX_PATHS:
-        try:
-            minutes = int(value)
-        except (TypeError, ValueError):
-            return value
-        return "never" if minutes <= 0 else minutes
+        if isinstance(value, bool):
+            raise ValueError("not a whole number")
+        if isinstance(value, str):
+            try:
+                minutes = int(value)
+            except ValueError:
+                raise ValueError("not a whole number") from None
+        else:
+            minutes = coerce_to_nix_type("int", value)
+        return "never" if minutes == 0 else coerce_to_nix_type("positive_int", minutes)
     return value
+
+
+def _without_binary_data(value: Any) -> Any:
+    """Copy *value* without the dict entries whose binary data the scan did not keep.
+
+    Raises :exc:`ValueError` when what is left cannot be written to a
+    `system.defaults.Custom*Preferences` option.
+    """
+    if isinstance(value, dict):
+        if "_type" in value:
+            # The Nix module system interprets this key instead of storing it.
+            raise ValueError("a `_type` key, which Nix reserves")
+        return {k: _without_binary_data(v) for k, v in value.items() if not is_binary_sentinel(v)}
+    if isinstance(value, list):
+        if any(is_binary_sentinel(v) for v in value):
+            raise ValueError("a list of binary data")
+        return [_without_binary_data(v) for v in value]
+    return value
+
+
+def _assign_custom_preference(
+    domain: str, key: str, value: Any, bucket: dict[str, dict[str, Any]], manual_report_comments: list[str]
+) -> None:
+    """Record an untyped preference in *bucket*, or why Nix cannot hold it."""
+    try:
+        if key == "_type":
+            raise ValueError("a `_type` key, which Nix reserves")
+        if is_binary_sentinel(value):
+            raise ValueError("binary data")
+        cleaned = _without_binary_data(value)
+        python_to_nix({key: cleaned})
+    except ValueError as exc:
+        manual_report_comments.append(f"[unsupported value] manual report: {domain} {key} holds {exc}")
+        return
+    except TypeError:
+        manual_report_comments.append(
+            f"[unsupported value] manual report: {domain} {key} holds a value that Nix cannot represent"
+        )
+        return
+    if cleaned != value:
+        manual_report_comments.append(f"[out of scope] binary data inside {domain} {key} was left out")
+    bucket.setdefault(domain, {})[key] = cleaned
 
 
 def _render_activation_script_item(
@@ -563,12 +626,64 @@ def _render_activation_script_item(
     return None, None, comment
 
 
-def _handle_native_item(
+def _assign_native_value(
+    nix_path: str, item: _CuratedItem, native: dict[str, Any], unsupported_values: dict[str, str]
+) -> None:
+    """Record *item*'s value for *nix_path*, or why the option cannot hold it."""
+    result = item.result
+    value = result.coercion(item.value) if result.coercion else item.value
+    nix_type = (result.metadata or {}).get("nix_type")
+    try:
+        value = _coerce_power_native_value(nix_path, value)
+        if nix_type is not None:
+            value = coerce_to_nix_type(nix_type, value)
+    except ValueError as exc:
+        unsupported_values[nix_path] = (
+            f"[unsupported value] manual report: the scanned value for {nix_path} is {exc}, "
+            "so the nix-darwin option cannot hold it"
+        )
+        return
+    native[nix_path] = value
+
+
+_FINDER_TARGET = "system.defaults.finder.NewWindowTarget"
+_FINDER_TARGET_PATH = "system.defaults.finder.NewWindowTargetPath"
+
+
+def _reconcile_finder_target(native: dict[str, Any], unsupported_values: dict[str, str]) -> None:
+    """Keep the two Finder new-window options consistent: nix-darwin asserts that
+    the path is set exactly when the target is "Other".
+
+    Finder keeps the last custom path after another target is chosen, and
+    ignores it, so a leftover path is dropped without a comment.
+    """
+    target = native.get(_FINDER_TARGET)
+    if target == "Other":
+        if _FINDER_TARGET_PATH not in native:
+            del native[_FINDER_TARGET]
+            unsupported_values[_FINDER_TARGET] = (
+                f"[unsupported value] manual report: {_FINDER_TARGET} is a custom folder, but the scan has no "
+                f"usable {_FINDER_TARGET_PATH}"
+            )
+        return
+    path = native.pop(_FINDER_TARGET_PATH, None)
+    if target is not None:
+        unsupported_values.pop(_FINDER_TARGET_PATH, None)
+    elif path is not None:
+        unsupported_values[_FINDER_TARGET_PATH] = (
+            f"[unsupported value] manual report: {_FINDER_TARGET_PATH} was left out, because the scan has no "
+            f"usable {_FINDER_TARGET}"
+        )
+
+
+def _handle_native_item(  # noqa: PLR0913
     item: _CuratedItem,
     reported_hardware_dependent_paths: set[str],
     native: dict[str, Any],
     activation_scripts: dict[str, str],
     manual_report_comments: list[str],
+    *,
+    unsupported_values: dict[str, str],
 ) -> None:
     """Route a NATIVE-tier result to a native assignment, a hardware-dependent
     self-guarding activation script, or (if uncoercible) a manual-report comment.
@@ -600,9 +715,7 @@ def _handle_native_item(
         activation_scripts[key] = script
         return
     if result.nix_path is not None:
-        value = result.coercion(item.value) if result.coercion else item.value
-        value = _coerce_power_native_value(result.nix_path, value)
-        native[result.nix_path] = value
+        _assign_native_value(result.nix_path, item, native, unsupported_values)
 
 
 def _build_render_context(items: list[_CuratedItem]) -> dict[str, Any]:
@@ -637,6 +750,7 @@ def _build_render_context(items: list[_CuratedItem]) -> dict[str, Any]:
     `sorted(activation_scripts.items())` keeps render order deterministic.
     """
     native: dict[str, Any] = {}
+    unsupported_values: dict[str, str] = {}
     custom_user_prefs: dict[str, dict[str, Any]] = {}
     custom_system_prefs: dict[str, dict[str, Any]] = {}
     activation_scripts: dict[str, str] = {}
@@ -650,7 +764,12 @@ def _build_render_context(items: list[_CuratedItem]) -> dict[str, Any]:
 
         if result.tier == ClassificationTier.NATIVE:
             _handle_native_item(
-                item, reported_hardware_dependent_paths, native, activation_scripts, manual_report_comments
+                item,
+                reported_hardware_dependent_paths,
+                native,
+                activation_scripts,
+                manual_report_comments,
+                unsupported_values=unsupported_values,
             )
         elif result.tier == ClassificationTier.CUSTOM_PREFS:
             if item.domain is None or item.key is None:
@@ -659,7 +778,7 @@ def _build_render_context(items: list[_CuratedItem]) -> dict[str, Any]:
                 # never return CUSTOM_PREFS) -- defensive, not expected.
                 continue
             bucket = custom_user_prefs if result.destination == "CustomUserPreferences" else custom_system_prefs
-            bucket.setdefault(item.domain, {})[item.key] = item.value
+            _assign_custom_preference(item.domain, item.key, item.value, bucket, manual_report_comments)
         elif result.tier == ClassificationTier.ACTIVATION_SCRIPT:
             script, asset, comment = _render_activation_script_item(result, metadata)
             if script is not None:
@@ -670,6 +789,11 @@ def _build_render_context(items: list[_CuratedItem]) -> dict[str, Any]:
                 manual_report_comments.append(comment)
         else:
             _handle_manual_report_item(item, activation_scripts, manual_report_comments)
+
+    _reconcile_finder_target(native, unsupported_values)
+    # Built-in and Bluetooth trackpads share their options: a value one of them
+    # supplied makes the other's unsupported value irrelevant.
+    manual_report_comments.extend(comment for path, comment in unsupported_values.items() if path not in native)
 
     # A real, confirmed-on-hardware case: pmset reports some keys (e.g.
     # "hibernatemode") under both "AC Power:" and "Battery Power:" with

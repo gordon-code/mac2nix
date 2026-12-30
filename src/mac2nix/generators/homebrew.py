@@ -22,7 +22,7 @@ from mac2nix._brew_taps import (
     tap_flake_ref,
     tap_input_name,
 )
-from mac2nix.generators._nix_render import render_template
+from mac2nix.generators._nix_render import NIX_INT_MAX, render_template
 from mac2nix.mappings.classifier import ClassificationResult, ClassificationTier, classify_brew_formula
 from mac2nix.models.application import BrewFormula, HomebrewState
 
@@ -33,7 +33,6 @@ _BUILD_OPTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+=@-]*")
 
 _TRUSTED_CONFIDENCE = frozenset({"OVERRIDE", "VERSIONED_PATTERN"})
 _INACTIVE_SERVICE_STATUSES = frozenset({"none", "stopped"})
-_MAX_APP_ID = 2**63 - 1  # the largest integer Nix holds
 _MAX_SHOWN = 100
 
 _NO_CHECKSUM_COMMENT = "the cask declares no checksum, so its download is not verified"
@@ -330,7 +329,7 @@ def _split_mas_apps(state: HomebrewState) -> tuple[dict[str, int], list[dict[str
     apps: dict[str, int] = {}
     left_out: list[dict[str, Any]] = []
     for app in sorted(state.mas_apps, key=lambda a: a.app_id):
-        if not 1 <= app.app_id <= _MAX_APP_ID:
+        if not 1 <= app.app_id <= NIX_INT_MAX:
             left_out.append(_entry("mas_app", _shown(app.name), carried=False, reason="invalid_app_id"))
             continue
         name = _clean_app_name(app.name) or str(app.app_id)

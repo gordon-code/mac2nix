@@ -107,7 +107,23 @@ def _realistic_state(shell: ShellConfig | None = None) -> SystemState:
     cases), and a genuinely-unmapped pmset key that stays MANUAL_REPORT.
     """
     domains = [
-        PreferencesDomain(domain_name="com.apple.dock", keys={"tilesize": 48}),
+        # Values as macOS stores them, not as nix-darwin types them.
+        PreferencesDomain(
+            domain_name="com.apple.dock",
+            keys={"tilesize": 48.0, "largesize": 300, "persistent-apps": [{"tile-data": {"book": "<data:4 bytes>"}}]},
+        ),
+        PreferencesDomain(
+            domain_name="com.apple.finder",
+            keys={"NewWindowTarget": "PfHm", "NewWindowTargetPath": "file:///Users/test/"},
+        ),
+        PreferencesDomain(domain_name="com.apple.AppleMultitouchTrackpad", keys={"Clicking": 1, "TrackpadPinch": 0}),
+        PreferencesDomain(
+            domain_name="NSGlobalDomain",
+            keys={
+                "com.apple.trackpad.scaling": -1,
+                "NSUserDictionaryReplacementItems": [{"on": 1, "replace": "omw", "with": "On my way!"}],
+            },
+        ),
         PreferencesDomain(
             domain_name="com.apple.symbolichotkeys",
             keys={"AppleSymbolicHotKeys": {"32": {"enabled": 0}}},

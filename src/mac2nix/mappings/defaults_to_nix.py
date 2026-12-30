@@ -7,7 +7,8 @@ Source data transcribed from hack/research/feat-research-1746313200-nix-darwin-d
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+import sys
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -70,6 +71,10 @@ def _reverse_lookup_factory(table: dict[Any, Any]) -> Callable[[Any], Any]:
     """
 
     def _reverse(value: Any) -> Any:
+        # A malformed plist can hold a list or dict here, which cannot be a table key;
+        # bools must not match int enum codes (False == 0, True == 1).
+        if isinstance(value, bool) or not isinstance(value, Hashable):
+            return value
         return table.get(value, value)
 
     return _reverse
@@ -84,6 +89,67 @@ reverse_ical_first_day_of_week = _reverse_lookup_factory(_ICAL_DAY_REVERSE)
 
 # Pattern 4: enum-to-string-code (finder NewWindowTarget: PfCm/PfHm/etc.)
 reverse_finder_new_window_target = _reverse_lookup_factory(_FINDER_WINDOW_TARGET_REVERSE)
+
+
+def _to_bool(value: Any) -> bool:
+    if value in (0, 1):
+        return bool(value)
+    raise ValueError("not a boolean")
+
+
+_NIX_INT_MAX = 2**63 - 1
+
+
+def _to_int(value: Any) -> int:
+    # Nix integer literals fit in signed 64-bit; the bound check also rejects infinities and NaN.
+    if isinstance(value, (int, float)) and abs(value) <= _NIX_INT_MAX and value == int(value):
+        return int(value)
+    raise ValueError("not a whole number")
+
+
+def _to_float(value: Any) -> float:
+    # Nix cannot parse a subnormal float; reject integers that lose precision in float64.
+    if isinstance(value, (int, float)) and (value == 0 or sys.float_info.min <= abs(value) <= sys.float_info.max):
+        as_float = float(value)
+        if not isinstance(value, int) or int(as_float) == value:
+            return as_float
+    raise ValueError("not a number")
+
+
+def coerce_to_nix_type(nix_type: str, value: Any) -> Any:
+    """Convert a scanned value to the type its nix-darwin option accepts.
+
+    macOS stores the same setting as a boolean, an integer or a float depending
+    on what wrote it, while nix-darwin accepts exactly one type per option.
+    Raises :exc:`ValueError` for a value that has no exact equivalent, and
+    :exc:`TypeError` for a *nix_type* this function does not know.
+    """
+    kind, _, constraint = nix_type.partition(":")
+    if kind == "bool":
+        return _to_bool(value)
+    if kind == "float":
+        return _to_float(value)
+    if kind in ("int", "positive_int", "bounded_int", "enum_int"):
+        number = _to_int(value)
+        if kind == "positive_int":
+            allowed = number > 0
+        elif kind == "bounded_int":
+            low, high = constraint.split("-")
+            allowed = int(low) <= number <= int(high)
+        else:
+            allowed = kind == "int" or str(number) in constraint.split("|")
+        if not allowed:
+            raise ValueError("outside the accepted values")
+        return number
+    if kind not in ("str", "path", "enum"):
+        raise TypeError(f"unknown nix_type {nix_type!r}")
+    if not isinstance(value, str):
+        raise ValueError("not a string")
+    if "\x00" in value:
+        raise ValueError("a string containing a NUL byte")
+    if kind == "enum" and value not in constraint.split("|"):
+        raise ValueError("outside the accepted values")
+    return value
 
 
 # ──────────────────────────────────────────────

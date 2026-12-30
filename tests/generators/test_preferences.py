@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -13,7 +14,10 @@ from mac2nix.generators.preferences import (
     CURATED_GLOBAL_DOMAIN_KEYS,
     CURATED_WHOLESALE_DOMAINS,
     WallpaperAsset,
+    _assign_custom_preference,
     _build_render_context,
+    _coerce_power_native_value,
+    _coerce_promoted_power_setting_value,
     _collect_power_items,
     _collect_preference_items,
     _CuratedItem,
@@ -62,6 +66,193 @@ class TestCuratedDomainAllowlists:
             "com.apple.trackpad.forceClick",
             "com.apple.swipescrolldirection",
         } == CURATED_GLOBAL_DOMAIN_KEYS
+
+
+class TestOptionTypes:
+    @staticmethod
+    def _render(domains: list[PreferencesDomain]) -> str:
+        state = _state(preferences=PreferencesResult(domains=domains), system=SystemConfig(hostname="test-host"))
+        return generate_preferences(state).rendered
+
+    def test_values_are_rendered_as_the_type_the_option_accepts(self) -> None:
+        domains = [
+            _domain("com.apple.dock", {"tilesize": 48.0, "largesize": 96.0}),
+            _domain("com.apple.AppleMultitouchTrackpad", {"Clicking": 0, "TrackpadPinch": 1}),
+            _domain("NSGlobalDomain", {"com.apple.trackpad.scaling": 3}),
+        ]
+        output = self._render(domains)
+
+        assert "system.defaults.dock.tilesize = lib.mkDefault 48;" in output
+        assert "system.defaults.dock.largesize = lib.mkDefault 96;" in output
+        assert "system.defaults.trackpad.Clicking = lib.mkDefault false;" in output
+        assert "system.defaults.trackpad.TrackpadPinch = lib.mkDefault true;" in output
+        assert 'NSGlobalDomain."com.apple.trackpad.scaling" = lib.mkDefault 3.0;' in output
+
+    def test_a_value_the_option_cannot_hold_is_reported_instead_of_rendered(self) -> None:
+        domains = [_domain("com.apple.dock", {"tilesize": 48.5, "largesize": 300})]
+        output = self._render(domains)
+
+        assert "lib.mkDefault" not in output
+        assert "# not automated: [unsupported value] manual report: the scanned value for " in output
+        assert "system.defaults.dock.tilesize is not a whole number" in output
+        assert "system.defaults.dock.largesize is outside the accepted values" in output
+
+    @pytest.mark.parametrize("bluetooth_first", [False, True])
+    def test_a_supported_value_wins_over_another_trackpads_unsupported_one(self, bluetooth_first: bool) -> None:
+        domains = [
+            _domain("com.apple.AppleMultitouchTrackpad", {"Clicking": 2}),
+            _domain("com.apple.driver.AppleBluetoothMultitouch.trackpad", {"Clicking": 1}),
+        ]
+        if bluetooth_first:
+            domains.reverse()
+        output = self._render(domains)
+
+        assert "system.defaults.trackpad.Clicking = lib.mkDefault true;" in output
+        assert "unsupported value" not in output
+
+    def test_finder_path_is_rendered_with_a_custom_target(self) -> None:
+        output = self._render(
+            [_domain("com.apple.finder", {"NewWindowTarget": "PfLo", "NewWindowTargetPath": "file:///Users/test/a/"})]
+        )
+
+        assert 'NewWindowTarget = lib.mkDefault "Other";' in output
+        assert 'NewWindowTargetPath = lib.mkDefault "file:///Users/test/a/";' in output
+
+    def test_leftover_finder_path_is_dropped(self) -> None:
+        output = self._render(
+            [_domain("com.apple.finder", {"NewWindowTarget": "PfHm", "NewWindowTargetPath": "file:///Users/test/a/"})]
+        )
+
+        assert 'NewWindowTarget = lib.mkDefault "Home";' in output
+        assert "NewWindowTargetPath" not in output
+
+    @pytest.mark.parametrize(
+        "keys",
+        [
+            {"NewWindowTarget": "PfLo"},
+            {"NewWindowTarget": "PfLo", "NewWindowTargetPath": 3},
+            {"NewWindowTarget": "PfXx", "NewWindowTargetPath": "file:///Users/test/a/"},
+            {"NewWindowTarget": ["PfHm"]},
+            {"NewWindowTargetPath": "file:///Users/test/a/"},
+        ],
+    )
+    def test_inconsistent_finder_target_is_reported(self, keys: dict) -> None:
+        output = self._render([_domain("com.apple.finder", keys)])
+
+        assert "lib.mkDefault" not in output
+        assert "# not automated: [unsupported value]" in output
+        for key in keys:
+            assert f"system.defaults.finder.{key} " in output.replace("\n", " ")
+
+    def test_leftover_unusable_finder_path_is_not_reported(self) -> None:
+        output = self._render([_domain("com.apple.finder", {"NewWindowTarget": "PfHm", "NewWindowTargetPath": 3})])
+
+        assert "unsupported value" not in output
+
+    @pytest.mark.parametrize("bad", ["x", "0.5", "-5", "-" + "9" * 20, str(2**63), "9" * 20])
+    def test_unreadable_sleep_value_is_reported(self, bad: str) -> None:
+        system = SystemConfig(
+            hostname="test-host", power_settings={"ac_power.sleep": "5", "battery_power.disksleep": bad}
+        )
+        output = generate_preferences(_state(preferences=PreferencesResult(domains=[]), system=system)).rendered
+
+        assert "power.sleep.computer = lib.mkDefault 5;" in output
+        assert "power.sleep.harddisk =" not in output
+        assert "# not automated: [unsupported value] manual report: the scanned value for power.sleep.harddisk is " in (
+            output.replace("\n", " ")
+        )
+
+    @pytest.mark.parametrize("bad", [0.5, 1.9, True, False])
+    def test_power_coercion_rejects_fractional_floats_and_bools(self, bad: Any) -> None:
+        with pytest.raises(ValueError, match="not a whole number"):
+            _coerce_power_native_value("power.sleep.computer", bad)
+        assert _coerce_promoted_power_setting_value(bad) is None
+
+    def test_max_valid_power_values_are_rendered(self) -> None:
+        max_int = str(2**63 - 1)
+        system = SystemConfig(
+            hostname="test-host",
+            power_settings={"ac_power.sleep": max_int, "ac_power.hibernatemode": max_int},
+        )
+        output = generate_preferences(_state(preferences=PreferencesResult(domains=[]), system=system)).rendered
+
+        assert f"power.sleep.computer = lib.mkDefault {max_int};" in output
+        assert f"settingValue = toString {max_int};" in output
+        assert "pmset -a hibernatemode ${lib.escapeShellArg settingValue}" in output
+
+    @pytest.mark.parametrize("bad", [str(2**63), "9" * 20, "0.5"])
+    def test_oversized_promoted_power_value_is_reported(self, bad: str) -> None:
+        system = SystemConfig(hostname="test-host", power_settings={"ac_power.hibernatemode": bad})
+        output = generate_preferences(_state(preferences=PreferencesResult(domains=[]), system=system)).rendered
+
+        assert "pmset" not in output
+        assert "no nix-darwin option for system setting 'hibernatemode'" in output
+
+    def test_reserved_preference_name_is_reported(self) -> None:
+        output = self._render([_domain("com.apple.dock", {"_type": "if", "other-key": "kept"})])
+
+        assert 'other-key = "kept";' in output
+        assert "_type =" not in output
+        assert "[unsupported value] manual report: com.apple.dock _type holds " in output
+
+    def test_nested_binary_data_is_left_out(self) -> None:
+        tile = {"tile-data": {"file-label": "Example", "book": "<data:596 bytes>"}}
+        output = self._render([_domain("com.apple.dock", {"persistent-apps": [tile]})])
+
+        assert 'persistent-apps = [ { tile-data = { file-label = "Example"; }; } ];' in output
+        assert "<data:" not in output
+        assert "[out of scope] binary data inside com.apple.dock persistent-apps was left out" in output
+
+    def test_all_binary_dict_renders_empty_attrset_with_note(self) -> None:
+        output = self._render([_domain("com.apple.dock", {"example-key": {"only": "<data:4 bytes>"}})])
+
+        assert "example-key = {  };" in output
+        assert "<data:" not in output
+        assert "[out of scope] binary data inside com.apple.dock example-key was left out" in output
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            2**64 - 1,
+            [5e-324],
+            {"a": {"_type": "if"}},
+            [{"_type": "if"}],
+            ["<data:4 bytes>"],
+            {"items": ["<data:4 bytes>"]},
+            "val\x00ue",
+            {"k\x00": "v"},
+        ],
+    )
+    def test_custom_preference_nix_cannot_hold_is_reported(self, value: Any) -> None:
+        output = self._render([_domain("com.apple.dock", {"example-key": value, "other-key": "kept"})])
+
+        assert 'other-key = "kept";' in output
+        assert "example-key =" not in output
+        assert "[unsupported value] manual report: com.apple.dock example-key holds " in output
+
+    def test_nul_bytes_in_native_value_and_custom_key_are_reported(self) -> None:
+        output = self._render(
+            [
+                _domain("com.apple.finder", {"FXPreferredViewStyle": "Nl\x00sv"}),
+                _domain("com.apple.dock", {"bad\x00key": "ok", "other-key": "kept"}),
+            ]
+        )
+
+        assert "\x00" not in output
+        assert "FXPreferredViewStyle =" not in output
+        assert 'other-key = "kept";' in output
+        assert "# not automated: [unsupported value]" in output
+
+    def test_assign_custom_preference_reports_top_level_binary_sentinel(self) -> None:
+        bucket: dict[str, dict[str, Any]] = {}
+        comments: list[str] = []
+        _assign_custom_preference("com.apple.dock", "blob", "<data:4 bytes>", bucket, comments)
+
+        assert bucket == {}
+        assert comments == ["[unsupported value] manual report: com.apple.dock blob holds binary data"]
 
 
 class TestCuratedFiltering:

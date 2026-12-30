@@ -4,17 +4,51 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from typing import Any
 
 import jinja2
 
-_BARE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_'-]*$")
+_BARE_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_'-]*")
+
+# Largest magnitude Nix accepts as a signed 64-bit integer literal.
+NIX_INT_MAX = 2**63 - 1
+
+# Nix rejects these words as unquoted attribute names.
+_NIX_KEYWORDS = frozenset({"assert", "else", "if", "in", "inherit", "let", "rec", "then", "with"})
 
 
 def nix_string(s: str) -> str:
     """Render a Python string as a double-quoted Nix string literal."""
-    escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("${", "\\${")
+    if "\x00" in s:
+        raise TypeError("cannot render a string containing a NUL byte as a Nix literal")
+    # Nix turns an unescaped carriage return into a newline.
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("${", "\\${").replace("\r", "\\r")
     return f'"{escaped}"'
+
+
+def _nix_attr_name(name: str) -> str:
+    """Render an attribute name, quoting it unless Nix accepts it bare."""
+    if _BARE_KEY_RE.fullmatch(name) and name not in _NIX_KEYWORDS:
+        return name
+    return nix_string(name)
+
+
+def _nix_number(value: int | float) -> str:
+    """Render a finite number as a Nix literal that is safe as a function argument or list element.
+
+    Raises :exc:`TypeError` for a number outside the range of Nix literals.
+    """
+    too_large = isinstance(value, int) and abs(value) > NIX_INT_MAX
+    too_small = isinstance(value, float) and 0 < abs(value) < sys.float_info.min
+    if too_large or too_small:
+        raise TypeError(f"cannot render {value!r} as a Nix literal -- outside the range Nix can parse")
+    text = str(value)
+    if "e" in text and "." not in text:
+        # Nix reads `1e-05` as `1` followed by a variable named `e-05`.
+        text = text.replace("e", ".0e")
+    # Unparenthesized, `f -1` is a subtraction and `[ -1 ]` is a syntax error.
+    return f"({text})" if text.startswith("-") else text
 
 
 def python_to_nix(value: Any) -> str:
@@ -28,7 +62,7 @@ def python_to_nix(value: Any) -> str:
         msg = f"cannot render {value!r} as a Nix literal -- not a finite number"
         raise TypeError(msg)
     if isinstance(value, (int, float)):
-        return str(value)
+        return _nix_number(value)
     if value is None:
         return "null"
     if isinstance(value, str):
@@ -36,10 +70,7 @@ def python_to_nix(value: Any) -> str:
     if isinstance(value, list):
         return "[ " + " ".join(python_to_nix(v) for v in value) + " ]"
     if isinstance(value, dict):
-        items = " ".join(
-            f"{key if _BARE_KEY_RE.match(key) else nix_string(key)} = {python_to_nix(val)};"
-            for key, val in value.items()
-        )
+        items = " ".join(f"{_nix_attr_name(key)} = {python_to_nix(val)};" for key, val in value.items())
         return "{ " + items + " }"
     msg = f"cannot render {type(value).__name__!r} as a Nix literal"
     raise TypeError(msg)
@@ -106,7 +137,7 @@ def nix_comment(text: str) -> str:
     Replace rather than strip so multi-line input stays visible (if
     garbled) instead of silently disappearing.
     """
-    return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("\x00", " ").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
 def setup_jinja_env(loader: jinja2.BaseLoader | None = None) -> jinja2.Environment:

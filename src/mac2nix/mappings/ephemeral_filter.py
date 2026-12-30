@@ -163,7 +163,8 @@ def _is_uuid_value(value: Any) -> bool:
     return isinstance(value, str) and _is_uuid_string(value)
 
 
-def _is_binary_data_sentinel(value: Any) -> bool:
+def is_binary_sentinel(value: Any) -> bool:
+    """Whether *value* stands in for binary plist data that the scan did not keep."""
     return isinstance(value, str) and bool(_BINARY_DATA_SENTINEL_RE.match(value))
 
 
@@ -198,7 +199,7 @@ _KEY_PREDICATES: tuple[Any, ...] = (
 _VALUE_PREDICATES: tuple[Any, ...] = (
     _is_date_string_value,
     _is_uuid_value,
-    _is_binary_data_sentinel,
+    is_binary_sentinel,
     _is_ui_geometry_value,
 )
 

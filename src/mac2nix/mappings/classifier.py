@@ -18,7 +18,6 @@ architect plan and security design review this implementation follows.
 from __future__ import annotations
 
 import copy
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import IntEnum
@@ -32,7 +31,7 @@ from mac2nix.mappings.app_to_hm import get_hm_module
 from mac2nix.mappings.brew_to_nixpkgs import NixpkgsEquivalent, get_nixpkgs_equivalent, is_unnecessary_in_nix
 from mac2nix.mappings.defaults_to_nix import get_nix_option
 from mac2nix.mappings.dotfile_to_hm import get_hm_program
-from mac2nix.mappings.ephemeral_filter import is_ephemeral
+from mac2nix.mappings.ephemeral_filter import is_binary_sentinel, is_ephemeral
 from mac2nix.mappings.non_defaults_to_nix import (
     ENVIRONMENT_MAP,
     NETWORKING_MAP,
@@ -76,12 +75,6 @@ class ClassificationResult:
     coercion: Callable[[Any], Any] | None = None
     metadata: dict[str, Any] | None = None
 
-
-# sanitize_plist_values() (scanners/_utils.py) converts plist <data> blobs into
-# this sentinel string before scanner output ever reaches this layer -- real
-# `bytes` objects never appear here. Matching the sentinel is the only way to
-# detect binary-origin values (SEC-3): isinstance(value, bytes) would be dead code.
-_BINARY_SENTINEL_RE = re.compile(r"^<data:\d+ bytes>$")
 
 # The Application Firewall's alf domain has no entry in DEFAULTS_TO_NIX (the
 # module was removed from nix-darwin in June 2025); these are the only two
@@ -150,10 +143,6 @@ def _redact_sensitive_list_entries(entries: list[str]) -> tuple[list[str], bool]
     return result, redacted_any
 
 
-def _is_binary_sentinel(value: Any) -> bool:
-    return isinstance(value, str) and bool(_BINARY_SENTINEL_RE.match(value))
-
-
 def _preferences_tier2_destination(domain: PreferencesDomain) -> str:
     """Distinguish CustomUserPreferences vs CustomSystemPreferences by source_path.
 
@@ -187,7 +176,7 @@ def _classify_preference_precheck(
             },
         )
 
-    if _is_binary_sentinel(value):
+    if is_binary_sentinel(value):
         return ClassificationResult(
             tier=ClassificationTier.ACTIVATION_SCRIPT,
             destination=f"activationScripts: defaults write for {domain.domain_name} {key} (binary data)",

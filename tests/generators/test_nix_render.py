@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,20 @@ _DQUOTE = chr(34)
         ({"key": "value"}, '{ key = "value"; }'),
         ({"outer": {"inner": 1}}, "{ outer = { inner = 1; }; }"),
         ({"has space": 1}, '{ "has space" = 1; }'),
+        ({"replace": "omw", "with": "On my way!"}, '{ replace = "omw"; "with" = "On my way!"; }'),
+        (-1, "(-1)"),
+        (-1.5, "(-1.5)"),
+        (1e-05, "1.0e-05"),
+        (-1e-05, "(-1.0e-05)"),
+        (1e22, "1.0e+22"),
+        ("line\r\nbreak\r", '"line\\r\nbreak\\r"'),
+        (
+            dict.fromkeys(["assert", "else", "if", "in", "inherit", "let", "rec", "then", "with"], 1),
+            (
+                '{ "assert" = 1; "else" = 1; "if" = 1; "in" = 1; "inherit" = 1; '
+                '"let" = 1; "rec" = 1; "then" = 1; "with" = 1; }'
+            ),
+        ),
     ],
     ids=[
         "bool_true",
@@ -50,15 +66,69 @@ _DQUOTE = chr(34)
         "dict_bare_key",
         "nested_dict",
         "dict_key_needs_quoting",
+        "dict_key_is_nix_keyword",
+        "negative_int",
+        "negative_float",
+        "sci_notation_positive",
+        "sci_notation_negative",
+        "sci_notation_large",
+        "carriage_return_escaped",
+        "all_nix_keywords_quoted",
     ],
 )
 def test_python_to_nix(value: Any, expected: str) -> None:
     assert python_to_nix(value) == expected
 
 
+@pytest.mark.nix
+@pytest.mark.parametrize(
+    "value",
+    [
+        dict.fromkeys(["assert", "else", "if", "in", "inherit", "let", "rec", "then", "with"], 1),
+        dict.fromkeys(["or", "true", "null", "within", "with\n"], 1),
+        -1,
+        -1.5,
+        1e-05,
+        -1e-05,
+        2.5e-07,
+        1e22,
+        [-1, 2, -0.5],
+        2**63 - 1,
+        -(2**63) + 1,
+        sys.float_info.min,
+        -sys.float_info.min,
+        sys.float_info.max,
+        "line\r\nbreak\r",
+    ],
+)
+def test_python_to_nix_survives_real_nix_evaluation(require_nix_instantiate: None, value: Any) -> None:
+    """A rendered value must evaluate back to itself where `lib.mkDefault` puts it: as a function argument."""
+    result = subprocess.run(  # noqa: S603
+        ["nix-instantiate", "--eval", "--strict", "--json", "-E", f"(x: x) {python_to_nix(value)}"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == value
+
+
 def test_python_to_nix_raises_typeerror_for_unsupported_type() -> None:
     with pytest.raises(TypeError):
         python_to_nix((1, 2, 3))
+
+
+@pytest.mark.parametrize("value", ["a\x00b", {"bad\x00key": 1}])
+def test_python_to_nix_raises_typeerror_for_nul_bytes(value: Any) -> None:
+    with pytest.raises(TypeError, match="NUL byte"):
+        python_to_nix(value)
+
+
+@pytest.mark.parametrize("value", [2**63, -(2**63), 5e-324, -5e-324])
+def test_python_to_nix_raises_typeerror_for_numbers_nix_cannot_parse(value: float) -> None:
+    with pytest.raises(TypeError, match="outside the range Nix can parse"):
+        python_to_nix(value)
 
 
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
