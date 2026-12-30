@@ -62,12 +62,15 @@ def is_host_listed(hosts_block: str, hostname: str) -> bool:
     return re.search(pattern, hosts_block) is not None
 
 
+def _symlink_error(path: Path) -> str:
+    return f"{path} is a symlink, and mac2nix does not write through one -- replace it with a regular file"
+
+
 def refuse_symlinks(*paths: Path) -> None:
     """Raise ValueError if one of *paths* is a symlink: writing through it would change a file elsewhere."""
     for path in paths:
         if path.is_symlink():
-            msg = f"{path} is a symlink, and mac2nix does not write through one -- replace it with a regular file"
-            raise ValueError(msg)
+            raise ValueError(_symlink_error(path))
 
 
 def replace_file(path: Path, data: bytes) -> None:
@@ -84,8 +87,7 @@ def replace_file(path: Path, data: bytes) -> None:
         mode = 0o666 & ~umask
     else:
         if stat.S_ISLNK(st.st_mode):
-            msg = f"{path} is a symlink, and mac2nix does not write through one -- replace it with a regular file"
-            raise ValueError(msg)
+            raise ValueError(_symlink_error(path))
         mode = stat.S_IMODE(st.st_mode)
 
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
@@ -247,19 +249,22 @@ def _check_no_used_input_is_lost(output_dir: Path, kept: set[str]) -> None:
     Such a host's pins are unknown, and it can import any module in the repo. So every
     module counts, except those of the hosts that have a sidecar.
     """
+    content = (output_dir / "flake.nix").read_text()
+    start, end = inner_span(content, "TAPS")
+    taps_block = strip_nix_comments(content[start:end])
+    lost = set(_DECLARED_TAP_INPUT.findall(taps_block)) - kept
+    if not lost:
+        return
+
     host_dirs = [
         path for path in sorted((output_dir / "hosts" / "darwin").glob("*/")) if not path.is_symlink() and path.is_dir()
     ]
-    content = (output_dir / "flake.nix").read_text()
     try:
         hosts_block: str | None = flake_hosts_block(content)
     except ValueError:
         hosts_block = None
     unknown = [path for path in host_dirs if _is_host_missing_sidecar(path, hosts_block)]
-    start, end = inner_span(content, "TAPS")
-    taps_block = strip_nix_comments(content[start:end])
-    lost = set(_DECLARED_TAP_INPUT.findall(taps_block)) - kept
-    if not unknown or not lost:
+    if not unknown:
         return
 
     known_generated = {path / "homebrew-packages.nix" for path in host_dirs if (path / META_FILENAME).exists()}

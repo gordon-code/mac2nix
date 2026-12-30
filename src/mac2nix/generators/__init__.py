@@ -101,8 +101,10 @@ def _refuse_symlinks(*paths: Path) -> None:
 
 def _write_generated(path: Path, data: str | bytes) -> None:
     """Replace the generated file *path*; raises GenerateError if it is a symlink."""
-    _refuse_symlinks(path)
-    replace_file(path, data.encode() if isinstance(data, str) else data)
+    try:
+        replace_file(path, data.encode() if isinstance(data, str) else data)
+    except ValueError as exc:
+        raise GenerateError(str(exc)) from exc
 
 
 def _read_host_meta(host_dir: Path) -> dict[str, Any]:
