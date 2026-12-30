@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -122,11 +123,52 @@ class TestOptionTypes:
         assert 'NewWindowTarget = lib.mkDefault "Home";' in output
         assert "NewWindowTargetPath" not in output
 
-    def test_custom_finder_target_without_a_path_is_reported(self) -> None:
-        output = self._render([_domain("com.apple.finder", {"NewWindowTarget": "PfLo"})])
+    @pytest.mark.parametrize(
+        "keys",
+        [
+            {"NewWindowTarget": "PfLo"},
+            {"NewWindowTarget": "PfLo", "NewWindowTargetPath": 3},
+            {"NewWindowTarget": "PfXx", "NewWindowTargetPath": "file:///Users/test/a/"},
+            {"NewWindowTarget": ["PfHm"]},
+            {"NewWindowTargetPath": "file:///Users/test/a/"},
+        ],
+    )
+    def test_inconsistent_finder_target_is_reported(self, keys: dict) -> None:
+        output = self._render([_domain("com.apple.finder", keys)])
 
         assert "lib.mkDefault" not in output
-        assert "# not automated: [unsupported value]" in output
+        for key in keys:
+            assert f"system.defaults.finder.{key} " in output.replace("\n", " ")
+
+    def test_leftover_unusable_finder_path_is_not_reported(self) -> None:
+        output = self._render([_domain("com.apple.finder", {"NewWindowTarget": "PfHm", "NewWindowTargetPath": 3})])
+
+        assert "unsupported value" not in output
+
+    def test_unreadable_sleep_value_is_reported(self) -> None:
+        system = SystemConfig(
+            hostname="test-host", power_settings={"ac_power.sleep": "5", "battery_power.disksleep": "x"}
+        )
+        output = generate_preferences(_state(preferences=PreferencesResult(domains=[]), system=system)).rendered
+
+        assert "power.sleep.computer = lib.mkDefault 5;" in output
+        assert "scanned value for power.sleep.harddisk is not a whole number" in output
+
+    def test_nested_binary_data_is_left_out(self) -> None:
+        tile = {"tile-data": {"file-label": "Example", "book": "<data:596 bytes>"}}
+        output = self._render([_domain("com.apple.dock", {"persistent-apps": [tile]})])
+
+        assert 'persistent-apps = [ { tile-data = { file-label = "Example"; }; } ];' in output
+        assert "<data:" not in output
+        assert "[out of scope] binary data inside com.apple.dock persistent-apps was left out" in output
+
+    @pytest.mark.parametrize("value", [float("inf"), 2**64 - 1, [5e-324], {"a": {"_type": "if"}}, ["<data:4 bytes>"]])
+    def test_custom_preference_nix_cannot_hold_is_reported(self, value: Any) -> None:
+        output = self._render([_domain("com.apple.dock", {"example-key": value, "other-key": "kept"})])
+
+        assert 'other-key = "kept";' in output
+        assert "example-key =" not in output
+        assert "[unsupported value] manual report: com.apple.dock example-key holds " in output
 
 
 class TestCuratedFiltering:

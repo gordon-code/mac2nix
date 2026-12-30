@@ -150,7 +150,8 @@ def _redact_sensitive_list_entries(entries: list[str]) -> tuple[list[str], bool]
     return result, redacted_any
 
 
-def _is_binary_sentinel(value: Any) -> bool:
+def is_binary_sentinel(value: Any) -> bool:
+    """Whether *value* stands in for binary plist data that the scan did not keep."""
     return isinstance(value, str) and bool(_BINARY_SENTINEL_RE.match(value))
 
 
@@ -187,7 +188,7 @@ def _classify_preference_precheck(
             },
         )
 
-    if _is_binary_sentinel(value):
+    if is_binary_sentinel(value):
         return ClassificationResult(
             tier=ClassificationTier.ACTIVATION_SCRIPT,
             destination=f"activationScripts: defaults write for {domain.domain_name} {key} (binary data)",

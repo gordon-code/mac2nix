@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -71,7 +71,8 @@ def _reverse_lookup_factory(table: dict[Any, Any]) -> Callable[[Any], Any]:
     """
 
     def _reverse(value: Any) -> Any:
-        return table.get(value, value)
+        # A malformed plist can hold a list or dict here, which cannot be a table key.
+        return table.get(value, value) if isinstance(value, Hashable) else value
 
     return _reverse
 
@@ -94,14 +95,15 @@ def _to_bool(value: Any) -> bool:
 
 
 def _to_int(value: Any) -> int:
-    # Nix integers are 64-bit. The range check also rejects infinities and NaN.
-    if isinstance(value, (int, float)) and -(2**63) <= value < 2**63 and value == int(value):
+    # Nix integer literals are below 2**63. The range check also rejects infinities and NaN.
+    if isinstance(value, (int, float)) and abs(value) < 2**63 and value == int(value):
         return int(value)
     raise ValueError("not a whole number")
 
 
 def _to_float(value: Any) -> float:
-    if isinstance(value, (int, float)) and abs(value) <= sys.float_info.max:
+    # Nix cannot parse a subnormal float.
+    if isinstance(value, (int, float)) and (value == 0 or sys.float_info.min <= abs(value) <= sys.float_info.max):
         return float(value)
     raise ValueError("not a number")
 

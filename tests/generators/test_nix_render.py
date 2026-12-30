@@ -72,6 +72,9 @@ def test_python_to_nix(value: Any, expected: str) -> None:
         2.5e-07,
         1e22,
         [-1, 2, -0.5],
+        2**63 - 1,
+        -(2**63) + 1,
+        "line\r\nbreak\r",
     ],
 )
 def test_python_to_nix_survives_real_nix_evaluation(require_nix_instantiate: None, value: Any) -> None:
@@ -90,6 +93,12 @@ def test_python_to_nix_survives_real_nix_evaluation(require_nix_instantiate: Non
 def test_python_to_nix_raises_typeerror_for_unsupported_type() -> None:
     with pytest.raises(TypeError):
         python_to_nix((1, 2, 3))
+
+
+@pytest.mark.parametrize("value", [2**63, -(2**63), 5e-324])
+def test_python_to_nix_raises_typeerror_for_numbers_nix_cannot_parse(value: float) -> None:
+    with pytest.raises(TypeError, match="outside the range Nix can parse"):
+        python_to_nix(value)
 
 
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])

@@ -299,6 +299,8 @@ class TestCoerceToNixType:
             ("int", 48.5),
             ("int", "48"),
             ("int", 10**400),
+            ("int", -(2**63)),
+            ("float", 5e-324),
             ("float", 10**400),
             ("int", float("inf")),
             ("int", float("nan")),

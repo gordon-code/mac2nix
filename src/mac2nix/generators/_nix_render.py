@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from typing import Any
 
 import jinja2
@@ -16,7 +17,8 @@ _NIX_KEYWORDS = frozenset({"assert", "else", "if", "in", "inherit", "let", "rec"
 
 def nix_string(s: str) -> str:
     """Render a Python string as a double-quoted Nix string literal."""
-    escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("${", "\\${")
+    # Nix turns an unescaped carriage return into a newline.
+    escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("${", "\\${").replace("\r", "\\r")
     return f'"{escaped}"'
 
 
@@ -28,7 +30,14 @@ def _nix_attr_name(name: str) -> str:
 
 
 def _nix_number(value: int | float) -> str:
-    """Render a finite number as a Nix literal that is safe as a function argument or list element."""
+    """Render a finite number as a Nix literal that is safe as a function argument or list element.
+
+    Raises :exc:`TypeError` for a number outside the range of Nix literals.
+    """
+    too_large = isinstance(value, int) and abs(value) >= 2**63
+    too_small = isinstance(value, float) and 0 < abs(value) < sys.float_info.min
+    if too_large or too_small:
+        raise TypeError(f"cannot render {value!r} as a Nix literal -- outside the range Nix can parse")
     text = str(value)
     if "e" in text and "." not in text:
         # Nix reads `1e-05` as `1` followed by a variable named `e-05`.

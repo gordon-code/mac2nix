@@ -108,7 +108,10 @@ def _realistic_state(shell: ShellConfig | None = None) -> SystemState:
     """
     domains = [
         # Values as macOS stores them, not as nix-darwin types them.
-        PreferencesDomain(domain_name="com.apple.dock", keys={"tilesize": 48.0, "largesize": 300}),
+        PreferencesDomain(
+            domain_name="com.apple.dock",
+            keys={"tilesize": 48.0, "largesize": 300, "persistent-apps": [{"tile-data": {"book": "<data:4 bytes>"}}]},
+        ),
         PreferencesDomain(
             domain_name="com.apple.finder",
             keys={"NewWindowTarget": "PfHm", "NewWindowTargetPath": "file:///Users/test/"},
