@@ -107,6 +107,14 @@ def _write_generated(path: Path, data: str | bytes) -> None:
         raise GenerateError(str(exc)) from exc
 
 
+def _write_meta(path: Path, text: str) -> None:
+    """Replace the host sidecar *path* atomically; raises GenerateError if it is a symlink."""
+    try:
+        write_atomic(path, text)
+    except ValueError as exc:
+        raise GenerateError(str(exc)) from exc
+
+
 def _read_host_meta(host_dir: Path) -> dict[str, Any]:
     return json.loads((host_dir / META_FILENAME).read_text())
 
@@ -134,7 +142,7 @@ def _store_host_imports_hash(host_dir: Path, inner: str) -> None:
     except (OSError, json.JSONDecodeError):
         return
     meta["generate_imports_hash"] = hashlib.sha256(inner.encode()).hexdigest()
-    write_atomic(host_dir / META_FILENAME, json.dumps(meta, indent=2))
+    _write_meta(host_dir / META_FILENAME, json.dumps(meta, indent=2))
 
 
 def _write_wallpaper_asset(host_dir: Path, asset: WallpaperAsset) -> None:
@@ -174,7 +182,7 @@ def _write_wallpaper_asset(host_dir: Path, asset: WallpaperAsset) -> None:
     if meta is not None:
         meta["wallpaper_asset_filename"] = asset.filename
         meta["wallpaper_asset_hash"] = hashlib.sha256(asset.data).hexdigest()
-        write_atomic(host_dir / META_FILENAME, json.dumps(meta, indent=2))
+        _write_meta(host_dir / META_FILENAME, json.dumps(meta, indent=2))
 
 
 def _regenerate_host_imports(output_dir: Path, hostname: str) -> None:
@@ -313,11 +321,11 @@ def _write_homebrew(homebrew: HomebrewState, output_dir: Path, host_dir: Path) -
 
     meta[TAPS_META_KEY] = output.taps
     meta[MIGRATED_META_KEY] = output.migrated_formulae
-    write_atomic(meta_path, json.dumps(meta, indent=2))
+    _write_meta(meta_path, json.dumps(meta, indent=2))
     try:
         rebuild_taps_block(output_dir)
     except Exception as exc:
-        write_atomic(meta_path, before)
+        _write_meta(meta_path, before)
         if isinstance(exc, ValueError):
             raise GenerateError(str(exc)) from exc
         raise

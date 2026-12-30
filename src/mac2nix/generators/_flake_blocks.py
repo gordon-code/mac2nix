@@ -33,11 +33,11 @@ STATE_FILENAME = ".mac2nix-state.json"
 # The names `tap_input_name()` makes.
 _TAP_INPUT = re.compile(r"\btap_[a-z0-9_-]+_[0-9a-f]{8}\b")
 # Declared input bindings in a comment-stripped TAPS block (not URL query/path segments).
-_DECLARED_TAP_INPUT = re.compile(rf'(?:^|[;\n])\s*"?({_TAP_INPUT.pattern})"?\s*=')
+_DECLARED_TAP_INPUT = re.compile(rf'(?:^|[;\n])\s*"?({_TAP_INPUT.pattern})"?(?:\.[A-Za-z0-9_\'-]+)*\s*=')
 # Single-pass Nix string/comment scanner so `#` inside strings or `/* ... */` is never misparsed.
 _NIX_TOKEN = re.compile(
     r'"(?:\\.|[^"\\])*"'
-    r"|''(?:'''|''\$|''\\.|.)*?''"
+    r"|''(?:'''|''\$|''\\.|[^']|'(?!'))*''"
     r"|/\*.*?\*/"
     r"|#[^\n]*",
     re.DOTALL,

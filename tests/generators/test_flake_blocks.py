@@ -317,13 +317,28 @@ class TestMissingSidecar:
         self._lose_sidecar(output_dir)
         name = tap_input_name("acme/tools", _DEFAULT_REF)
         (output_dir / "hosts" / "darwin" / "hosta" / "homebrew-packages.nix").write_text(
-            f"# {name}\n/* {name} */\n{{ }}\n"
+            f"script = ''\n  echo ''$HOME\n'';\n# {name}\n/* {name} */\nother = ''ok'';\n"
         )
         _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
 
         rebuild_taps_block(output_dir)
 
         assert name not in _block(output_dir)
+
+    def test_dotted_tap_declaration_in_taps_block_is_still_protected(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        name = tap_input_name("acme/tools", _DEFAULT_REF)
+        flake = output_dir / "flake.nix"
+        flake.write_text(
+            flake.read_text().replace(
+                f'    {name} = {{ url = "{_DEFAULT_REF}"; flake = false; }};',
+                f'    {name}.url = "{_DEFAULT_REF}";\n    {name}.flake = false;',
+            )
+        )
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
+
+        with pytest.raises(ValueError, match=r"hosta.*\.mac2nix-meta\.json is missing"):
+            rebuild_taps_block(output_dir)
 
     def test_multiple_missing_sidecars_use_plural_wording(self, output_dir: Path) -> None:
         self._lose_sidecar(output_dir)
