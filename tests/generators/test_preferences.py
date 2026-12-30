@@ -145,14 +145,29 @@ class TestOptionTypes:
 
         assert "unsupported value" not in output
 
-    def test_unreadable_sleep_value_is_reported(self) -> None:
+    @pytest.mark.parametrize("bad", ["x", "9" * 20])
+    def test_unreadable_sleep_value_is_reported(self, bad: str) -> None:
         system = SystemConfig(
-            hostname="test-host", power_settings={"ac_power.sleep": "5", "battery_power.disksleep": "x"}
+            hostname="test-host", power_settings={"ac_power.sleep": "5", "battery_power.disksleep": bad}
         )
         output = generate_preferences(_state(preferences=PreferencesResult(domains=[]), system=system)).rendered
 
         assert "power.sleep.computer = lib.mkDefault 5;" in output
         assert "scanned value for power.sleep.harddisk is not a whole number" in output
+
+    def test_oversized_promoted_power_value_is_reported(self) -> None:
+        system = SystemConfig(hostname="test-host", power_settings={"ac_power.hibernatemode": "9" * 20})
+        output = generate_preferences(_state(preferences=PreferencesResult(domains=[]), system=system)).rendered
+
+        assert "pmset" not in output
+        assert "no nix-darwin option for system setting 'hibernatemode'" in output
+
+    def test_reserved_preference_name_is_reported(self) -> None:
+        output = self._render([_domain("com.apple.dock", {"_type": "if", "other-key": "kept"})])
+
+        assert 'other-key = "kept";' in output
+        assert "_type =" not in output
+        assert "[unsupported value] manual report: com.apple.dock _type holds " in output
 
     def test_nested_binary_data_is_left_out(self) -> None:
         tile = {"tile-data": {"file-label": "Example", "book": "<data:596 bytes>"}}

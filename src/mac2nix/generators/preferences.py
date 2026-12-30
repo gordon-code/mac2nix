@@ -285,7 +285,7 @@ def _coerce_promoted_power_setting_value(value: Any) -> int | None:
         coerced = int(value)
     except (TypeError, ValueError):
         return None
-    return coerced if coerced >= 0 else None
+    return coerced if 0 <= coerced < 2**63 else None
 
 
 def _build_promoted_power_setting_activation_script(pmset_key: str, value: int) -> str:
@@ -525,7 +525,7 @@ def _coerce_power_native_value(nix_path: str, value: Any) -> Any:
             minutes = int(value)
         except (TypeError, ValueError):
             raise ValueError("not a whole number") from None
-        return "never" if minutes <= 0 else minutes
+        return "never" if minutes <= 0 else coerce_to_nix_type("int", minutes)
     return value
 
 
@@ -552,7 +552,7 @@ def _assign_custom_preference(
 ) -> None:
     """Record an untyped preference in *bucket*, or why Nix cannot hold it."""
     try:
-        cleaned = _without_binary_data(value)
+        cleaned = _without_binary_data({key: value})[key]
         python_to_nix(cleaned)
     except ValueError as exc:
         manual_report_comments.append(f"[unsupported value] manual report: {domain} {key} holds {exc}")
