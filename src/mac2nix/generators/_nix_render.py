@@ -11,12 +11,17 @@ import jinja2
 
 _BARE_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_'-]*")
 
+# Largest magnitude Nix accepts as a signed 64-bit integer literal.
+NIX_INT_MAX = 2**63 - 1
+
 # Nix rejects these words as unquoted attribute names.
 _NIX_KEYWORDS = frozenset({"assert", "else", "if", "in", "inherit", "let", "rec", "then", "with"})
 
 
 def nix_string(s: str) -> str:
     """Render a Python string as a double-quoted Nix string literal."""
+    if "\x00" in s:
+        raise TypeError("cannot render a string containing a NUL byte as a Nix literal")
     # Nix turns an unescaped carriage return into a newline.
     escaped = s.replace("\\", "\\\\").replace('"', '\\"').replace("${", "\\${").replace("\r", "\\r")
     return f'"{escaped}"'
@@ -34,7 +39,7 @@ def _nix_number(value: int | float) -> str:
 
     Raises :exc:`TypeError` for a number outside the range of Nix literals.
     """
-    too_large = isinstance(value, int) and abs(value) >= 2**63
+    too_large = isinstance(value, int) and abs(value) > NIX_INT_MAX
     too_small = isinstance(value, float) and 0 < abs(value) < sys.float_info.min
     if too_large or too_small:
         raise TypeError(f"cannot render {value!r} as a Nix literal -- outside the range Nix can parse")
@@ -132,7 +137,7 @@ def nix_comment(text: str) -> str:
     Replace rather than strip so multi-line input stays visible (if
     garbled) instead of silently disappearing.
     """
-    return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("\x00", " ").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
 def setup_jinja_env(loader: jinja2.BaseLoader | None = None) -> jinja2.Environment:

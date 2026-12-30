@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from mac2nix.generators._nix_render import (
+    NIX_INT_MAX,
     nix_post_activation_script,
     nix_string,
     python_to_nix,
@@ -281,11 +282,19 @@ def _coerce_promoted_power_setting_value(value: Any) -> int | None:
     doesn't cleanly coerce is never passed through as a raw scanned string
     -- the caller falls back to the manual-report path instead.
     """
-    try:
-        coerced = int(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return None
-    return coerced if 0 <= coerced < 2**63 else None
+    if isinstance(value, str):
+        try:
+            coerced = int(value)
+        except ValueError:
+            return None
+        return coerced if 0 <= coerced <= NIX_INT_MAX else None
+    try:
+        coerced = coerce_to_nix_type("int", value)
+    except ValueError:
+        return None
+    return coerced if coerced >= 0 else None
 
 
 def _build_promoted_power_setting_activation_script(pmset_key: str, value: int) -> str:
@@ -521,11 +530,16 @@ def _build_wallpaper_activation_script(wallpaper_path_nix_expr: str) -> str:
 
 def _coerce_power_native_value(nix_path: str, value: Any) -> Any:
     if nix_path in _POWER_SLEEP_NIX_PATHS:
-        try:
-            minutes = int(value)
-        except (TypeError, ValueError):
-            raise ValueError("not a whole number") from None
-        return "never" if minutes <= 0 else coerce_to_nix_type("int", minutes)
+        if isinstance(value, bool):
+            raise ValueError("not a whole number")
+        if isinstance(value, str):
+            try:
+                minutes = int(value)
+            except ValueError:
+                raise ValueError("not a whole number") from None
+        else:
+            minutes = coerce_to_nix_type("int", value)
+        return "never" if minutes == 0 else coerce_to_nix_type("positive_int", minutes)
     return value
 
 
@@ -552,8 +566,12 @@ def _assign_custom_preference(
 ) -> None:
     """Record an untyped preference in *bucket*, or why Nix cannot hold it."""
     try:
-        cleaned = _without_binary_data({key: value})[key]
-        python_to_nix(cleaned)
+        if key == "_type":
+            raise ValueError("a `_type` key, which Nix reserves")
+        if is_binary_sentinel(value):
+            raise ValueError("binary data")
+        cleaned = _without_binary_data(value)
+        python_to_nix({key: cleaned})
     except ValueError as exc:
         manual_report_comments.append(f"[unsupported value] manual report: {domain} {key} holds {exc}")
         return

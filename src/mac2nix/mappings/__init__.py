@@ -43,11 +43,12 @@ from mac2nix.mappings.defaults_to_nix import (
     DEFAULTS_TO_NIX,
     DOMAIN_ALIASES,
     NixOption,
+    coerce_to_nix_type,
     get_nix_option,
     get_unmapped_keys,
 )
 from mac2nix.mappings.dotfile_to_hm import DOTFILE_TO_HM, get_hm_program
-from mac2nix.mappings.ephemeral_filter import filter_ephemeral, is_ephemeral
+from mac2nix.mappings.ephemeral_filter import filter_ephemeral, is_binary_sentinel, is_ephemeral
 from mac2nix.mappings.non_defaults_to_nix import (
     FONT_TO_NIXPKGS,
     LAUNCHD_KEYS_TO_DROP,
@@ -102,6 +103,7 @@ __all__ = [
     "classify_shell_setting",
     "classify_system_setting",
     "classify_wallpaper",
+    "coerce_to_nix_type",
     "filter_ephemeral",
     "get_app_config",
     "get_font_nixpkgs",
@@ -113,6 +115,7 @@ __all__ = [
     "get_power_nix_option",
     "get_shell_program",
     "get_unmapped_keys",
+    "is_binary_sentinel",
     "is_ephemeral",
     "is_launchd_key_droppable",
     "is_unnecessary_in_nix",

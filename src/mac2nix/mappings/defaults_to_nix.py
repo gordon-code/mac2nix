@@ -71,8 +71,11 @@ def _reverse_lookup_factory(table: dict[Any, Any]) -> Callable[[Any], Any]:
     """
 
     def _reverse(value: Any) -> Any:
-        # A malformed plist can hold a list or dict here, which cannot be a table key.
-        return table.get(value, value) if isinstance(value, Hashable) else value
+        # A malformed plist can hold a list or dict here, which cannot be a table key;
+        # bools must not match int enum codes (False == 0, True == 1).
+        if isinstance(value, bool) or not isinstance(value, Hashable):
+            return value
+        return table.get(value, value)
 
     return _reverse
 
@@ -94,17 +97,22 @@ def _to_bool(value: Any) -> bool:
     raise ValueError("not a boolean")
 
 
+_NIX_INT_MAX = 2**63 - 1
+
+
 def _to_int(value: Any) -> int:
-    # Nix integer literals are below 2**63. The range check also rejects infinities and NaN.
-    if isinstance(value, (int, float)) and abs(value) < 2**63 and value == int(value):
+    # Nix integer literals fit in signed 64-bit; the bound check also rejects infinities and NaN.
+    if isinstance(value, (int, float)) and abs(value) <= _NIX_INT_MAX and value == int(value):
         return int(value)
     raise ValueError("not a whole number")
 
 
 def _to_float(value: Any) -> float:
-    # Nix cannot parse a subnormal float.
+    # Nix cannot parse a subnormal float; reject integers that lose precision in float64.
     if isinstance(value, (int, float)) and (value == 0 or sys.float_info.min <= abs(value) <= sys.float_info.max):
-        return float(value)
+        as_float = float(value)
+        if not isinstance(value, int) or int(as_float) == value:
+            return as_float
     raise ValueError("not a number")
 
 
@@ -137,6 +145,8 @@ def coerce_to_nix_type(nix_type: str, value: Any) -> Any:
         raise TypeError(f"unknown nix_type {nix_type!r}")
     if not isinstance(value, str):
         raise ValueError("not a string")
+    if "\x00" in value:
+        raise ValueError("a string containing a NUL byte")
     if kind == "enum" and value not in constraint.split("|"):
         raise ValueError("outside the accepted values")
     return value
