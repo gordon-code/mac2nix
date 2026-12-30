@@ -1,8 +1,13 @@
 """Tests for defaults_to_nix mapping layer."""
 
+from typing import Any
+
+import pytest
+
 from mac2nix.mappings.defaults_to_nix import (
     DEFAULTS_TO_NIX,
     DOMAIN_ALIASES,
+    coerce_to_nix_type,
     get_nix_option,
     get_unmapped_keys,
 )
@@ -259,3 +264,51 @@ class TestDictIntegrity:
 
     def test_unknown_domain_returns_none(self) -> None:
         assert get_nix_option("com.apple.not.a.real.domain", "autohide") is None
+
+
+@pytest.mark.parametrize(
+    ("nix_type", "value", "expected"),
+    [
+        ("bool", 0, False),
+        ("bool", 1, True),
+        ("bool", 1.0, True),
+        ("bool", True, True),
+        ("int", 48.0, 48),
+        ("int", True, 1),
+        ("positive_int", 2, 2),
+        ("bounded_int:16-128", 128.0, 128),
+        ("enum_int:0|2", 2.0, 2),
+        ("float", 1, 1.0),
+        ("float", 0.5, 0.5),
+        ("str", "Nlsv", "Nlsv"),
+        ("enum:bottom|left|right", "left", "left"),
+    ],
+)
+def test_coerce_to_nix_type_converts_exact_equivalents(nix_type: str, value: Any, expected: Any) -> None:
+    result = coerce_to_nix_type(nix_type, value)
+    assert result == expected
+    assert type(result) is type(expected)
+
+
+@pytest.mark.parametrize(
+    ("nix_type", "value"),
+    [
+        ("bool", 2),
+        ("bool", "yes"),
+        ("int", 48.5),
+        ("int", "48"),
+        ("int", float("inf")),
+        ("int", float("nan")),
+        ("float", float("inf")),
+        ("positive_int", 0),
+        ("bounded_int:16-128", 129),
+        ("enum_int:0|2", 1),
+        ("float", True),
+        ("float", "0.5"),
+        ("str", 3),
+        ("enum:bottom|left|right", "top"),
+    ],
+)
+def test_coerce_to_nix_type_rejects_values_without_an_exact_equivalent(nix_type: str, value: Any) -> None:
+    with pytest.raises(ValueError, match=r"^(not a|outside)"):
+        coerce_to_nix_type(nix_type, value)

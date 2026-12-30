@@ -6,6 +6,7 @@ Source data transcribed from hack/research/feat-research-1746313200-nix-darwin-d
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -84,6 +85,55 @@ reverse_ical_first_day_of_week = _reverse_lookup_factory(_ICAL_DAY_REVERSE)
 
 # Pattern 4: enum-to-string-code (finder NewWindowTarget: PfCm/PfHm/etc.)
 reverse_finder_new_window_target = _reverse_lookup_factory(_FINDER_WINDOW_TARGET_REVERSE)
+
+
+def _to_bool(value: Any) -> bool:
+    if value in (0, 1):
+        return bool(value)
+    raise ValueError("not a boolean")
+
+
+def _to_int(value: Any) -> int:
+    if isinstance(value, (int, float)) and math.isfinite(value) and value == int(value):
+        return int(value)
+    raise ValueError("not a whole number")
+
+
+def _to_float(value: Any) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    raise ValueError("not a number")
+
+
+def coerce_to_nix_type(nix_type: str, value: Any) -> Any:
+    """Convert a scanned value to the type its nix-darwin option accepts.
+
+    macOS stores the same setting as a boolean, an integer or a float depending
+    on what wrote it, while nix-darwin accepts exactly one type per option.
+    Raises :exc:`ValueError` for a value that has no exact equivalent.
+    """
+    kind, _, constraint = nix_type.partition(":")
+    if kind == "bool":
+        return _to_bool(value)
+    if kind == "float":
+        return _to_float(value)
+    if kind in ("int", "positive_int", "bounded_int", "enum_int"):
+        number = _to_int(value)
+        if kind == "positive_int":
+            allowed = number > 0
+        elif kind == "bounded_int":
+            low, high = constraint.split("-")
+            allowed = int(low) <= number <= int(high)
+        else:
+            allowed = kind == "int" or str(number) in constraint.split("|")
+        if not allowed:
+            raise ValueError("outside the accepted values")
+        return number
+    if not isinstance(value, str):
+        raise ValueError("not a string")
+    if kind == "enum" and value not in constraint.split("|"):
+        raise ValueError("outside the accepted values")
+    return value
 
 
 # ──────────────────────────────────────────────

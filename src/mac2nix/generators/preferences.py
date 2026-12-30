@@ -21,6 +21,7 @@ from mac2nix.mappings.classifier import (
     classify_system_setting,
     classify_wallpaper,
 )
+from mac2nix.mappings.defaults_to_nix import coerce_to_nix_type
 from mac2nix.models.preferences import PreferencesDomain
 from mac2nix.models.system_state import SystemState
 
@@ -602,6 +603,16 @@ def _handle_native_item(
     if result.nix_path is not None:
         value = result.coercion(item.value) if result.coercion else item.value
         value = _coerce_power_native_value(result.nix_path, value)
+        nix_type = (result.metadata or {}).get("nix_type")
+        if nix_type is not None:
+            try:
+                value = coerce_to_nix_type(nix_type, value)
+            except ValueError as exc:
+                manual_report_comments.append(
+                    f"[unsupported value] manual report: the scanned value for {result.nix_path} is {exc}, "
+                    f"so nix-darwin's {nix_type} option cannot hold it"
+                )
+                return
         native[result.nix_path] = value
 
 

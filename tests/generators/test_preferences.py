@@ -64,6 +64,33 @@ class TestCuratedDomainAllowlists:
         } == CURATED_GLOBAL_DOMAIN_KEYS
 
 
+class TestOptionTypes:
+    def test_values_are_rendered_as_the_type_the_option_accepts(self) -> None:
+        domains = [
+            _domain("com.apple.dock", {"tilesize": 48.0, "largesize": 96.0}),
+            _domain("com.apple.AppleMultitouchTrackpad", {"Clicking": 0, "TrackpadPinch": 1}),
+            _domain("NSGlobalDomain", {"com.apple.trackpad.scaling": 3}),
+        ]
+        state = _state(preferences=PreferencesResult(domains=domains), system=SystemConfig(hostname="test-host"))
+        output = generate_preferences(state).rendered
+
+        assert "system.defaults.dock.tilesize = lib.mkDefault 48;" in output
+        assert "system.defaults.dock.largesize = lib.mkDefault 96;" in output
+        assert "system.defaults.trackpad.Clicking = lib.mkDefault false;" in output
+        assert "system.defaults.trackpad.TrackpadPinch = lib.mkDefault true;" in output
+        assert 'NSGlobalDomain."com.apple.trackpad.scaling" = lib.mkDefault 3.0;' in output
+
+    def test_a_value_the_option_cannot_hold_is_reported_instead_of_rendered(self) -> None:
+        domains = [_domain("com.apple.dock", {"tilesize": 48.5, "largesize": 300})]
+        state = _state(preferences=PreferencesResult(domains=domains), system=SystemConfig(hostname="test-host"))
+        output = generate_preferences(state).rendered
+
+        assert "lib.mkDefault" not in output
+        assert "# not automated: [unsupported value] manual report: the scanned value for " in output
+        assert "system.defaults.dock.tilesize is not a whole number" in output
+        assert "system.defaults.dock.largesize is outside the accepted values" in output
+
+
 class TestCuratedFiltering:
     def test_curated_filtering(self) -> None:
         domains = [
