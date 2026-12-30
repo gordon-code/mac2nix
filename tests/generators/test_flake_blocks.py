@@ -229,6 +229,36 @@ class TestRebuildTapsBlockRefusals:
         assert _snapshot(output_dir) == before
 
 
+class TestMissingSidecar:
+    """A host whose sidecar was lost still needs the inputs its homebrew-packages.nix names."""
+
+    @staticmethod
+    def _lose_sidecar(output_dir: Path) -> None:
+        sidecar = _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        name = tap_input_name("acme/tools", _DEFAULT_REF)
+        (sidecar.parent / "homebrew-packages.nix").write_text(f'{{ inputs, ... }}: {{ x = inputs."{name}"; }}\n')
+        rebuild_taps_block(output_dir)
+        sidecar.unlink()
+
+    def test_dropping_a_still_used_input_raises_and_changes_nothing(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
+        before = _snapshot(output_dir)
+
+        with pytest.raises(ValueError, match=r"hosta.*\.mac2nix-meta\.json is missing"):
+            rebuild_taps_block(output_dir)
+
+        assert _snapshot(output_dir) == before
+
+    def test_an_input_another_host_still_pins_is_not_a_loss(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {"acme/tools": _DEFAULT_REF}))
+
+        rebuild_taps_block(output_dir)
+
+        assert tap_input_name("acme/tools", _DEFAULT_REF) in _block(output_dir)
+
+
 class TestHandEditWarning:
     @staticmethod
     def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:

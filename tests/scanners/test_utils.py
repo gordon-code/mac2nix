@@ -21,6 +21,12 @@ from mac2nix.scanners._utils import (
     sanitize_plist_values,
 )
 
+_BROKEN_XML_PLISTS = {
+    "truncated": '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>Label</key>',
+    "bad-date": '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><date>soon</date></plist>',
+    "unknown-encoding": '<?xml version="1.0" encoding="made-up"?><plist version="1.0"></plist>',
+}
+
 
 class TestRunCommand:
     def test_run_command_success(self) -> None:
@@ -131,6 +137,14 @@ class TestReadPlistSafe:
         result = read_plist_safe(bad_file)
 
         assert result is None
+
+    @pytest.mark.parametrize("body", _BROKEN_XML_PLISTS.values(), ids=_BROKEN_XML_PLISTS)
+    def test_read_plist_safe_broken_xml(self, tmp_path: Path, body: str) -> None:
+        bad_file = tmp_path / "broken.plist"
+        bad_file.write_text(body)
+
+        with patch("mac2nix.scanners._utils.run_command", return_value=None):
+            assert read_plist_safe(bad_file) is None
 
     def test_read_plist_safe_missing(self, tmp_path: Path) -> None:
         missing = tmp_path / "nonexistent.plist"
@@ -324,6 +338,18 @@ class TestReadLaunchdPlists:
 
         assert len(results) == 1
         assert results[0][2]["Label"] == "com.test.good"
+
+    def test_a_truncated_xml_plist_does_not_stop_the_others(self, tmp_path: Path) -> None:
+        (tmp_path / "a-broken.plist").write_text(_BROKEN_XML_PLISTS["truncated"])
+        (tmp_path / "good.plist").write_bytes(plistlib.dumps({"Label": "com.test.good"}))
+
+        with (
+            patch("mac2nix.scanners._utils.LAUNCHD_DIRS", [(tmp_path, "user")]),
+            patch("mac2nix.scanners._utils.run_command", return_value=None),
+        ):
+            results = read_launchd_plists()
+
+        assert [data["Label"] for _path, _source, data in results] == ["com.test.good"]
 
     def test_multiple_dirs(self, tmp_path: Path) -> None:
         user_dir = tmp_path / "UserAgents"

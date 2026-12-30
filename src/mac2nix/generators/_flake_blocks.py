@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -29,26 +30,45 @@ TAPS_META_KEY = "homebrew_taps"
 META_FILENAME = ".mac2nix-meta.json"
 STATE_FILENAME = ".mac2nix-state.json"
 
+# The names `tap_input_name()` makes.
+_TAP_INPUT = re.compile(r"\btap_[a-z0-9_-]+_[0-9a-f]{8}\b")
+# The same in the TAPS block, but not as a part of an input's URL.
+_DECLARED_TAP_INPUT = re.compile(rf"(?<![\w.~+/:-]){_TAP_INPUT.pattern}")
 
-def write_atomic(path: Path, text: str) -> None:
+
+def refuse_symlinks(*paths: Path) -> None:
+    """Raise ValueError if one of *paths* is a symlink: writing through it would change a file elsewhere."""
+    for path in paths:
+        if path.is_symlink():
+            msg = f"{path} is a symlink, and mac2nix does not write through one -- replace it with a regular file"
+            raise ValueError(msg)
+
+
+def replace_file(path: Path, data: bytes) -> None:
     """Replace *path* through a temporary file in its directory, keeping its mode.
 
     A full disk then fails the write and leaves the old file, not a truncated one.
+    Raises ValueError if *path* is a symlink.
     """
-    target = path.resolve()
-    target.touch(exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    refuse_symlinks(path)
+    path.touch(exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     tmp = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(text)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        shutil.copymode(target, tmp)
-        tmp.replace(target)
+        shutil.copymode(path, tmp)
+        tmp.replace(path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """`replace_file()` for text."""
+    replace_file(path, text.encode())
 
 
 def _markers(name: str) -> tuple[str, str]:
@@ -160,15 +180,44 @@ def _read_host_taps(output_dir: Path) -> set[tuple[str, str]]:
     return pins
 
 
+def _check_no_used_input_is_lost(output_dir: Path, kept: set[str]) -> None:
+    """Raise ValueError if an input not in *kept* would go while a host without a sidecar may still use it.
+
+    Such a host's pins are unknown, and it can import any module in the repo. So every
+    module counts, except those of the hosts that have a sidecar.
+    """
+    host_dirs = [path for path in sorted((output_dir / "hosts" / "darwin").glob("*/")) if path.is_dir()]
+    unknown = [path for path in host_dirs if not (path / META_FILENAME).exists()]
+    content = (output_dir / "flake.nix").read_text()
+    start, end = inner_span(content, "TAPS")
+    lost = set(_DECLARED_TAP_INPUT.findall(content[start:end])) - kept
+    if not unknown or not lost:
+        return
+
+    known_generated = {path / "homebrew-packages.nix" for path in host_dirs if path not in unknown}
+    for module in sorted(output_dir.rglob("*.nix")):
+        if module == output_dir / "flake.nix" or module in known_generated or not module.is_file():
+            continue
+        if not lost.isdisjoint(_TAP_INPUT.findall(module.read_text(errors="replace"))):
+            msg = (
+                f"{module} still uses taps pinned in flake.nix, but "
+                f"{', '.join(str(path / META_FILENAME) for path in unknown)} is missing -- "
+                "restore it (from git, say), or delete the host's directory if the host is gone"
+            )
+            raise ValueError(msg)
+
+
 def rebuild_taps_block(output_dir: Path) -> None:
     """Rewrite flake.nix's TAPS block from the taps of every host's sidecar.
 
     A tap leaves the block when no host lists it. Every sidecar entry is
     validated before flake.nix is touched.
 
-    Raises ValueError for an unreadable sidecar, an invalid entry, or
-    markers that are missing, repeated or out of order.
+    Raises ValueError for an unreadable sidecar, an invalid entry, a missing
+    sidecar whose host may still use a tap, or markers that are missing, repeated
+    or out of order.
     """
     inputs = sorted((tap_input_name(tap, ref), ref) for tap, ref in _read_host_taps(output_dir))
     lines = "".join(f"    {name} = {{ url = {nix_string(ref)}; flake = false; }};\n" for name, ref in inputs)
+    _check_no_used_input_is_lost(output_dir, {name for name, _ref in inputs})
     splice_block(output_dir, "TAPS", lines + "    ", written_by="generate", warn_if_unrecorded=True)

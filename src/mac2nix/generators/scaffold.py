@@ -19,7 +19,7 @@ import yaml
 
 from mac2nix.generators import Mac2NixError
 from mac2nix.generators._flake_blocks import META_FILENAME as _META_FILENAME
-from mac2nix.generators._flake_blocks import STATE_FILENAME, inner_span, splice_block, write_atomic
+from mac2nix.generators._flake_blocks import STATE_FILENAME, inner_span, refuse_symlinks, splice_block, write_atomic
 from mac2nix.generators._nix_render import nix_string
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,9 @@ def has_hosts_sentinels(flake_content: str) -> bool:
 
 
 _META_KEYS = ("hostname", "username", "system", "age_public_key")
+
+# The files add_host() rewrites for all hosts.
+_SHARED_FILES = ("flake.nix", ".sops.yaml", STATE_FILENAME)
 
 _TEMPLATES_ROOT = ("templates", "scaffold")
 
@@ -180,6 +183,24 @@ def _parse_age_public_key(key_path: Path) -> str:
 
 
 def _load_all_host_metadata(output_dir: Path) -> list[dict[str, Any]]:
+    """Read every host's sidecar.
+
+    Raises ScaffoldError for an unusable one, and for a host that flake.nix lists and that
+    has a directory but no sidecar: regenerating without it would drop the host.
+    """
+    flake_content = (output_dir / "flake.nix").read_text()
+    start, end = inner_span(flake_content, "HOSTS")
+    hosts_block = re.sub(r"#[^\n]*", "", flake_content[start:end])
+    hosts_block = re.sub(r"/\*.*?\*/", "", hosts_block, flags=re.DOTALL)
+    for host_dir in sorted((output_dir / "hosts" / "darwin").glob("*/")):
+        listed = re.search(rf"\bhostname\s*=\s*{re.escape(nix_string(host_dir.name))}", hosts_block) is not None
+        if listed and not (host_dir / _META_FILENAME).exists():
+            msg = (
+                f"host {host_dir.name!r} is registered in flake.nix, but {host_dir / _META_FILENAME} is missing — "
+                "restore it (from git, say), or delete the host's directory if the host is gone"
+            )
+            raise ScaffoldError(msg)
+
     meta_paths = sorted((output_dir / "hosts" / "darwin").glob(f"*/{_META_FILENAME}"))
     metas = []
     for path in meta_paths:
@@ -305,6 +326,14 @@ def _create_host_secrets_file(output_dir: Path, hostname: str, age_key_path: Pat
     _run_sops(["sops", "--encrypt", "--in-place", str(secrets_path)], output_dir, env, "final empty-document encrypt")
 
 
+def _is_own_key(key_path: Path, fingerprint: str) -> bool:
+    """Whether the key at *key_path* is the one this call generated; if not, it is not ours to delete."""
+    try:
+        return _parse_age_public_key(key_path) == fingerprint
+    except (OSError, ValueError, ScaffoldError):
+        return False
+
+
 def _roll_back(created: list[Path], shared_before: dict[Path, str | None]) -> None:
     """Undo a failed `add_host()` call: remove what it *created*, then restore the shared files it rewrites.
 
@@ -351,6 +380,7 @@ def _check_framework(output_dir: Path) -> None:
         raise ScaffoldError(msg)
     try:
         inner_span(flake_content, "HOSTS")
+        refuse_symlinks(*(output_dir / name for name in _SHARED_FILES))
     except ValueError as exc:
         raise ScaffoldError(str(exc)) from exc
     _load_all_host_metadata(output_dir)
@@ -422,6 +452,8 @@ def add_host(
     user_file = output_dir / "users" / f"{username}.nix"
     created: list[Path] = []
     shared_before: dict[Path, str | None] = {}
+    key_path = _age_key_path(username)
+    fingerprint: str | None = None
 
     try:
         host_dir.mkdir(parents=True)
@@ -433,13 +465,11 @@ def add_host(
             user_config = _render_placeholders(_read_template("users", "user.nix"), hostname, username)
             _write_new_file(user_file, user_config, created)
 
-        key_path = _age_key_path(username)
         if key_path.resolve().is_relative_to(output_dir.resolve()):
             msg = f"refusing to generate an age key inside {output_dir} — keys must live outside the framework repo"
             raise ScaffoldError(msg)
 
         fingerprint = generate_age_key(username)
-        created.append(key_path)
 
         if not confirm_backup(fingerprint):
             msg = "age key backup not confirmed — aborting before flake/sops regeneration"
@@ -448,7 +478,7 @@ def add_host(
         meta = {"hostname": hostname, "username": username, "system": system, "age_public_key": fingerprint}
         _write_new_file(host_dir / _META_FILENAME, json.dumps(meta, indent=2), created)
 
-        for name in ("flake.nix", ".sops.yaml", STATE_FILENAME):
+        for name in _SHARED_FILES:
             path = output_dir / name
             shared_before[path] = path.read_text() if path.exists() else None
         metas = _load_all_host_metadata(output_dir)
@@ -456,6 +486,8 @@ def add_host(
         _regenerate_sops_yaml(output_dir, metas)
         _create_host_secrets_file(output_dir, hostname, key_path, created)
     except BaseException:  # Ctrl-C too, or the next run would find a half-registered host
+        if fingerprint is not None and _is_own_key(key_path, fingerprint):
+            created.append(key_path)
         _roll_back(created, shared_before)
         raise
 
