@@ -564,12 +564,55 @@ def _render_activation_script_item(
     return None, None, comment
 
 
-def _handle_native_item(
+def _assign_native_value(
+    nix_path: str, item: _CuratedItem, native: dict[str, Any], unsupported_values: dict[str, str]
+) -> None:
+    """Record *item*'s value for *nix_path*, or why the option cannot hold it."""
+    result = item.result
+    value = result.coercion(item.value) if result.coercion else item.value
+    value = _coerce_power_native_value(nix_path, value)
+    nix_type = (result.metadata or {}).get("nix_type")
+    if nix_type is not None:
+        try:
+            value = coerce_to_nix_type(nix_type, value)
+        except ValueError as exc:
+            unsupported_values[nix_path] = (
+                f"[unsupported value] manual report: the scanned value for {nix_path} is {exc}, "
+                f"so nix-darwin's {nix_type} option cannot hold it"
+            )
+            return
+    native[nix_path] = value
+
+
+_FINDER_TARGET = "system.defaults.finder.NewWindowTarget"
+_FINDER_TARGET_PATH = "system.defaults.finder.NewWindowTargetPath"
+
+
+def _reconcile_finder_target(native: dict[str, Any], manual_report_comments: list[str]) -> None:
+    """Keep the two Finder new-window options consistent: nix-darwin asserts that
+    the path is set exactly when the target is "Other".
+
+    Finder keeps the last custom path after another target is chosen, and
+    ignores it, so a leftover path is dropped without a comment.
+    """
+    if native.get(_FINDER_TARGET) != "Other":
+        native.pop(_FINDER_TARGET_PATH, None)
+    elif _FINDER_TARGET_PATH not in native:
+        del native[_FINDER_TARGET]
+        manual_report_comments.append(
+            f"[unsupported value] manual report: {_FINDER_TARGET} is a custom folder, but the scan has no "
+            f"{_FINDER_TARGET_PATH}"
+        )
+
+
+def _handle_native_item(  # noqa: PLR0913
     item: _CuratedItem,
     reported_hardware_dependent_paths: set[str],
     native: dict[str, Any],
     activation_scripts: dict[str, str],
     manual_report_comments: list[str],
+    *,
+    unsupported_values: dict[str, str],
 ) -> None:
     """Route a NATIVE-tier result to a native assignment, a hardware-dependent
     self-guarding activation script, or (if uncoercible) a manual-report comment.
@@ -601,19 +644,7 @@ def _handle_native_item(
         activation_scripts[key] = script
         return
     if result.nix_path is not None:
-        value = result.coercion(item.value) if result.coercion else item.value
-        value = _coerce_power_native_value(result.nix_path, value)
-        nix_type = (result.metadata or {}).get("nix_type")
-        if nix_type is not None:
-            try:
-                value = coerce_to_nix_type(nix_type, value)
-            except ValueError as exc:
-                manual_report_comments.append(
-                    f"[unsupported value] manual report: the scanned value for {result.nix_path} is {exc}, "
-                    f"so nix-darwin's {nix_type} option cannot hold it"
-                )
-                return
-        native[result.nix_path] = value
+        _assign_native_value(result.nix_path, item, native, unsupported_values)
 
 
 def _build_render_context(items: list[_CuratedItem]) -> dict[str, Any]:
@@ -648,6 +679,7 @@ def _build_render_context(items: list[_CuratedItem]) -> dict[str, Any]:
     `sorted(activation_scripts.items())` keeps render order deterministic.
     """
     native: dict[str, Any] = {}
+    unsupported_values: dict[str, str] = {}
     custom_user_prefs: dict[str, dict[str, Any]] = {}
     custom_system_prefs: dict[str, dict[str, Any]] = {}
     activation_scripts: dict[str, str] = {}
@@ -661,7 +693,12 @@ def _build_render_context(items: list[_CuratedItem]) -> dict[str, Any]:
 
         if result.tier == ClassificationTier.NATIVE:
             _handle_native_item(
-                item, reported_hardware_dependent_paths, native, activation_scripts, manual_report_comments
+                item,
+                reported_hardware_dependent_paths,
+                native,
+                activation_scripts,
+                manual_report_comments,
+                unsupported_values=unsupported_values,
             )
         elif result.tier == ClassificationTier.CUSTOM_PREFS:
             if item.domain is None or item.key is None:
@@ -681,6 +718,11 @@ def _build_render_context(items: list[_CuratedItem]) -> dict[str, Any]:
                 manual_report_comments.append(comment)
         else:
             _handle_manual_report_item(item, activation_scripts, manual_report_comments)
+
+    # Built-in and Bluetooth trackpads share their options: a value one of them
+    # supplied makes the other's unsupported value irrelevant.
+    manual_report_comments.extend(comment for path, comment in unsupported_values.items() if path not in native)
+    _reconcile_finder_target(native, manual_report_comments)
 
     # A real, confirmed-on-hardware case: pmset reports some keys (e.g.
     # "hibernatemode") under both "AC Power:" and "Battery Power:" with

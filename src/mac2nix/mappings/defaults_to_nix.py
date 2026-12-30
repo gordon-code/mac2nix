@@ -6,8 +6,8 @@ Source data transcribed from hack/research/feat-research-1746313200-nix-darwin-d
 
 from __future__ import annotations
 
-import math
 import re
+import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -94,13 +94,14 @@ def _to_bool(value: Any) -> bool:
 
 
 def _to_int(value: Any) -> int:
-    if isinstance(value, (int, float)) and math.isfinite(value) and value == int(value):
+    # Nix integers are 64-bit. The range check also rejects infinities and NaN.
+    if isinstance(value, (int, float)) and -(2**63) <= value < 2**63 and value == int(value):
         return int(value)
     raise ValueError("not a whole number")
 
 
 def _to_float(value: Any) -> float:
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+    if isinstance(value, (int, float)) and abs(value) <= sys.float_info.max:
         return float(value)
     raise ValueError("not a number")
 
@@ -110,7 +111,8 @@ def coerce_to_nix_type(nix_type: str, value: Any) -> Any:
 
     macOS stores the same setting as a boolean, an integer or a float depending
     on what wrote it, while nix-darwin accepts exactly one type per option.
-    Raises :exc:`ValueError` for a value that has no exact equivalent.
+    Raises :exc:`ValueError` for a value that has no exact equivalent, and
+    :exc:`TypeError` for a *nix_type* this function does not know.
     """
     kind, _, constraint = nix_type.partition(":")
     if kind == "bool":
@@ -129,6 +131,8 @@ def coerce_to_nix_type(nix_type: str, value: Any) -> Any:
         if not allowed:
             raise ValueError("outside the accepted values")
         return number
+    if kind not in ("str", "path", "enum"):
+        raise TypeError(f"unknown nix_type {nix_type!r}")
     if not isinstance(value, str):
         raise ValueError("not a string")
     if kind == "enum" and value not in constraint.split("|"):

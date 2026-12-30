@@ -59,7 +59,8 @@ generated file. In `preferences.nix` it is a `# not automated:` comment
 prefixed with why: `[sensitive]` (a value
 that's deliberately never captured), `[coverage gap]` (no nix-darwin option
 exists yet), `[hardware-dependent]` (the target machine's support for the
-setting can't be known until activation time), or `[out of scope]` (outside
+setting can't be known until activation time), `[unsupported value]` (the
+nix-darwin option can't hold the scanned value), or `[out of scope]` (outside
 this generator's current scope). Review these and apply them manually where
 needed. Before the first switch with a generated `shell.nix`, follow
 [docs/runbooks/shell-verification.md](docs/runbooks/shell-verification.md),

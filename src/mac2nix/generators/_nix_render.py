@@ -8,7 +8,7 @@ from typing import Any
 
 import jinja2
 
-_BARE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_'-]*$")
+_BARE_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_'-]*")
 
 # Nix rejects these words as unquoted attribute names.
 _NIX_KEYWORDS = frozenset({"assert", "else", "if", "in", "inherit", "let", "rec", "then", "with"})
@@ -22,9 +22,19 @@ def nix_string(s: str) -> str:
 
 def _nix_attr_name(name: str) -> str:
     """Render an attribute name, quoting it unless Nix accepts it bare."""
-    if _BARE_KEY_RE.match(name) and name not in _NIX_KEYWORDS:
+    if _BARE_KEY_RE.fullmatch(name) and name not in _NIX_KEYWORDS:
         return name
     return nix_string(name)
+
+
+def _nix_number(value: int | float) -> str:
+    """Render a finite number as a Nix literal that is safe as a function argument or list element."""
+    text = str(value)
+    if "e" in text and "." not in text:
+        # Nix reads `1e-05` as `1` followed by a variable named `e-05`.
+        text = text.replace("e", ".0e")
+    # Unparenthesized, `f -1` is a subtraction and `[ -1 ]` is a syntax error.
+    return f"({text})" if text.startswith("-") else text
 
 
 def python_to_nix(value: Any) -> str:
@@ -38,7 +48,7 @@ def python_to_nix(value: Any) -> str:
         msg = f"cannot render {value!r} as a Nix literal -- not a finite number"
         raise TypeError(msg)
     if isinstance(value, (int, float)):
-        return str(value)
+        return _nix_number(value)
     if value is None:
         return "null"
     if isinstance(value, str):

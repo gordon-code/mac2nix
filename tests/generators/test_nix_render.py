@@ -60,15 +60,24 @@ def test_python_to_nix(value: Any, expected: str) -> None:
 
 
 @pytest.mark.nix
-def test_python_to_nix_keyword_keys_survive_real_nix_evaluation() -> None:
-    """Every Nix keyword, and names that only look like one, must round-trip as an attribute name."""
-    if shutil.which("nix-instantiate") is None:
-        pytest.skip("nix-instantiate not on PATH")
-    keywords = ["assert", "else", "if", "in", "inherit", "let", "rec", "then", "with"]
-    value = dict.fromkeys([*keywords, "or", "true", "null", "within"], 1)
-
+@pytest.mark.parametrize(
+    "value",
+    [
+        dict.fromkeys(["assert", "else", "if", "in", "inherit", "let", "rec", "then", "with"], 1),
+        dict.fromkeys(["or", "true", "null", "within", "with\n"], 1),
+        -1,
+        -1.5,
+        1e-05,
+        -1e-05,
+        2.5e-07,
+        1e22,
+        [-1, 2, -0.5],
+    ],
+)
+def test_python_to_nix_survives_real_nix_evaluation(require_nix_instantiate: None, value: Any) -> None:
+    """A rendered value must evaluate back to itself where `lib.mkDefault` puts it: as a function argument."""
     result = subprocess.run(  # noqa: S603
-        ["nix-instantiate", "--eval", "--strict", "--json", "-E", python_to_nix(value)],  # noqa: S607
+        ["nix-instantiate", "--eval", "--strict", "--json", "-E", f"(x: x) {python_to_nix(value)}"],  # noqa: S607
         capture_output=True,
         text=True,
         check=False,

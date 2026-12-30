@@ -65,14 +65,18 @@ class TestCuratedDomainAllowlists:
 
 
 class TestOptionTypes:
+    @staticmethod
+    def _render(domains: list[PreferencesDomain]) -> str:
+        state = _state(preferences=PreferencesResult(domains=domains), system=SystemConfig(hostname="test-host"))
+        return generate_preferences(state).rendered
+
     def test_values_are_rendered_as_the_type_the_option_accepts(self) -> None:
         domains = [
             _domain("com.apple.dock", {"tilesize": 48.0, "largesize": 96.0}),
             _domain("com.apple.AppleMultitouchTrackpad", {"Clicking": 0, "TrackpadPinch": 1}),
             _domain("NSGlobalDomain", {"com.apple.trackpad.scaling": 3}),
         ]
-        state = _state(preferences=PreferencesResult(domains=domains), system=SystemConfig(hostname="test-host"))
-        output = generate_preferences(state).rendered
+        output = self._render(domains)
 
         assert "system.defaults.dock.tilesize = lib.mkDefault 48;" in output
         assert "system.defaults.dock.largesize = lib.mkDefault 96;" in output
@@ -82,13 +86,47 @@ class TestOptionTypes:
 
     def test_a_value_the_option_cannot_hold_is_reported_instead_of_rendered(self) -> None:
         domains = [_domain("com.apple.dock", {"tilesize": 48.5, "largesize": 300})]
-        state = _state(preferences=PreferencesResult(domains=domains), system=SystemConfig(hostname="test-host"))
-        output = generate_preferences(state).rendered
+        output = self._render(domains)
 
         assert "lib.mkDefault" not in output
         assert "# not automated: [unsupported value] manual report: the scanned value for " in output
         assert "system.defaults.dock.tilesize is not a whole number" in output
         assert "system.defaults.dock.largesize is outside the accepted values" in output
+
+    @pytest.mark.parametrize("bluetooth_first", [False, True])
+    def test_a_supported_value_wins_over_another_trackpads_unsupported_one(self, bluetooth_first: bool) -> None:
+        domains = [
+            _domain("com.apple.AppleMultitouchTrackpad", {"Clicking": 2}),
+            _domain("com.apple.driver.AppleBluetoothMultitouch.trackpad", {"Clicking": 1}),
+        ]
+        if bluetooth_first:
+            domains.reverse()
+        output = self._render(domains)
+
+        assert "system.defaults.trackpad.Clicking = lib.mkDefault true;" in output
+        assert "unsupported value" not in output
+
+    def test_finder_path_is_rendered_with_a_custom_target(self) -> None:
+        output = self._render(
+            [_domain("com.apple.finder", {"NewWindowTarget": "PfLo", "NewWindowTargetPath": "file:///Users/test/a/"})]
+        )
+
+        assert 'NewWindowTarget = lib.mkDefault "Other";' in output
+        assert 'NewWindowTargetPath = lib.mkDefault "file:///Users/test/a/";' in output
+
+    def test_leftover_finder_path_is_dropped(self) -> None:
+        output = self._render(
+            [_domain("com.apple.finder", {"NewWindowTarget": "PfHm", "NewWindowTargetPath": "file:///Users/test/a/"})]
+        )
+
+        assert 'NewWindowTarget = lib.mkDefault "Home";' in output
+        assert "NewWindowTargetPath" not in output
+
+    def test_custom_finder_target_without_a_path_is_reported(self) -> None:
+        output = self._render([_domain("com.apple.finder", {"NewWindowTarget": "PfLo"})])
+
+        assert "lib.mkDefault" not in output
+        assert "# not automated: [unsupported value]" in output
 
 
 class TestCuratedFiltering:
