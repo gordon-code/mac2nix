@@ -143,8 +143,47 @@ class TestReadPlistSafe:
         bad_file = tmp_path / "broken.plist"
         bad_file.write_text(body)
 
-        with patch("mac2nix.scanners._utils.run_command", return_value=None):
+        with patch("mac2nix.scanners._utils.run_command", return_value=None) as mock_run:
             assert read_plist_safe(bad_file) is None
+
+        mock_run.assert_called_once_with(["plutil", "-convert", "xml1", "-o", "-", str(bad_file)])
+
+    def test_read_plist_safe_type_error_uses_plutil_fallback(self, tmp_path: Path) -> None:
+        plist_file = tmp_path / "odd.plist"
+        plist_file.write_text("placeholder")
+        converted = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<plist version="1.0"><dict><key>k</key><string>v</string></dict></plist>'
+        )
+
+        with (
+            patch("mac2nix.scanners._utils.plistlib.load", side_effect=TypeError("bad type")),
+            patch(
+                "mac2nix.scanners._utils.run_command",
+                return_value=subprocess.CompletedProcess(args=["plutil"], returncode=0, stdout=converted, stderr=""),
+            ) as mock_run,
+        ):
+            result = read_plist_safe(plist_file)
+
+        assert result == {"k": "v"}
+        mock_run.assert_called_once()
+
+    def test_read_plist_safe_logs_warning_when_plutil_returns_unparseable_xml(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        bad_file = tmp_path / "broken.plist"
+        bad_file.write_text(_BROKEN_XML_PLISTS["truncated"])
+
+        with (
+            patch(
+                "mac2nix.scanners._utils.run_command",
+                return_value=subprocess.CompletedProcess(args=["plutil"], returncode=0, stdout="<not xml", stderr=""),
+            ),
+            caplog.at_level(logging.WARNING, logger="mac2nix.scanners._utils"),
+        ):
+            assert read_plist_safe(bad_file) is None
+
+        assert "Skipping unreadable plist" in caplog.text
 
     def test_read_plist_safe_missing(self, tmp_path: Path) -> None:
         missing = tmp_path / "nonexistent.plist"

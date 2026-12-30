@@ -105,7 +105,8 @@ class PreferencesScanner(BaseScannerPlugin):
             return None
         try:
             data = plistlib.loads(result.stdout.encode())
-        except PLIST_PARSE_ERRORS:
+        except PLIST_PARSE_ERRORS as exc:
+            logger.warning("Skipping unreadable cfprefsd domain %s: %s", domain_name, exc)
             return None
         if not isinstance(data, dict):
             return None

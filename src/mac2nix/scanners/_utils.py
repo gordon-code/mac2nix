@@ -579,7 +579,8 @@ def _read_plist_via_plutil(path: Path) -> dict[str, Any] | list[Any] | None:
 
     try:
         root = ElementTree.fromstring(result.stdout)  # noqa: S314
-    except ElementTree.ParseError:
+    except ElementTree.ParseError as exc:
+        logger.warning("Skipping unreadable plist %s: plutil output is not valid XML (%s)", path, exc)
         return None
 
     top_dict = root.find("dict")
@@ -590,6 +591,7 @@ def _read_plist_via_plutil(path: Path) -> dict[str, Any] | list[Any] | None:
     if top_array is not None:
         return [_parse_xml_value(child) for child in top_array]
 
+    logger.warning("Skipping unreadable plist %s: plutil output has no top-level dict or array", path)
     return None
 
 

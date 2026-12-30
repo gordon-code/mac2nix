@@ -1,9 +1,12 @@
 """Tests for preferences scanner."""
 
+import logging
 import plistlib
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from mac2nix.models.preferences import PreferencesResult
 from mac2nix.scanners.preferences import PreferencesScanner
@@ -90,23 +93,35 @@ class TestPreferencesScanner:
         assert len(result.domains) == 1
         assert result.domains[0].domain_name == "good"
 
-    def test_truncated_xml_does_not_stop_the_scan(self, cmd_result, tmp_path: Path) -> None:
-        """Neither a truncated plist on disk nor a truncated `defaults export` hides the other domains."""
-        truncated = '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>a</key>'
-        (tmp_path / "a.broken.plist").write_text(truncated)
+    @pytest.mark.parametrize(
+        "broken_xml",
+        [
+            '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>a</key>',
+            '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><date>soon</date></plist>',
+            '<?xml version="1.0" encoding="made-up"?><plist version="1.0"></plist>',
+        ],
+        ids=["truncated", "bad-date", "unknown-encoding"],
+    )
+    def test_truncated_xml_does_not_stop_the_scan(
+        self, cmd_result, tmp_path: Path, broken_xml: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Neither a broken plist on disk nor a broken `defaults export` hides the other domains."""
+        (tmp_path / "a.broken.plist").write_text(broken_xml)
         (tmp_path / "com.good.plist").write_bytes(plistlib.dumps({"key": "value"}))
 
         def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-            return cmd_result("com.good, com.cfonly" if cmd == ["defaults", "domains"] else truncated)
+            return cmd_result("com.good, com.cfonly" if cmd == ["defaults", "domains"] else broken_xml)
 
         with (
             patch("mac2nix.scanners.preferences._PREF_GLOBS", [(tmp_path, "*.plist", "disk")]),
             patch("mac2nix.scanners._utils.run_command", return_value=None),
             patch("mac2nix.scanners.preferences.run_command", side_effect=fake_run),
+            caplog.at_level(logging.WARNING, logger="mac2nix.scanners.preferences"),
         ):
             result = PreferencesScanner().scan()
 
         assert [domain.domain_name for domain in result.domains] == ["com.good"]
+        assert "com.cfonly" in caplog.text
 
     def test_empty_dirs(self, tmp_path: Path) -> None:
         empty_dir = tmp_path / "empty"
