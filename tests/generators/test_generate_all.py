@@ -1083,11 +1083,13 @@ class TestGenerateAllSymlinks:
 
         assert not outside.exists()
 
-    def test_a_host_directory_that_is_a_symlink_is_refused(self, tmp_path: Path) -> None:
-        output_dir, [host_dir] = _repo(tmp_path, "myhost")
+    @pytest.mark.parametrize("rel", ["hosts", "hosts/darwin", "hosts/darwin/myhost"])
+    def test_a_host_directory_that_is_a_symlink_is_refused(self, tmp_path: Path, rel: str) -> None:
+        output_dir, [_host_dir] = _repo(tmp_path, "myhost")
+        target_dir = output_dir / rel
         outside = tmp_path / "outside"
-        host_dir.rename(outside)
-        host_dir.symlink_to(outside)
+        target_dir.rename(outside)
+        target_dir.symlink_to(outside)
         before = _snapshot(outside)
 
         with pytest.raises(GenerateError, match="symlink"):
@@ -1117,54 +1119,52 @@ class TestGenerateAllSymlinks:
         assert (outside / "wallpaper.jpg").read_bytes() == b"unrelated"
 
 
-def test_homebrew_stops_when_another_host_lost_its_sidecar(tmp_path: Path) -> None:
-    output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
-    generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
-    (dir_a / _META).unlink()
-    before = _snapshot(output_dir)
+class TestGenerateAllMissingSidecar:
+    def test_homebrew_stops_when_another_host_lost_its_sidecar(self, tmp_path: Path) -> None:
+        output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
+        (dir_a / _META).unlink()
+        before = _snapshot(output_dir)
 
-    with pytest.raises(GenerateError, match="hosta"):
+        with pytest.raises(GenerateError, match="hosta"):
+            generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+
+    def test_homebrew_stops_when_a_new_tap_url_only_mentions_the_lost_input(self, tmp_path: Path) -> None:
+        output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
+        (dir_a / _META).unlink()
+        before = _snapshot(output_dir)
+        url = f"https://git.example.com/x/{tap_input_name('acme/tools', 'github:acme/homebrew-tools')}"
+        state = _brew_state(taps=["other/tap"], tap_urls={"other/tap": url}, formulae=_formulae("pyenv"))
+
+        with pytest.raises(GenerateError, match="hosta"):
+            generate_all(state, output_dir, "hostb", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+
+    @pytest.mark.parametrize("module", ["brew-local.nix", "brew/local.nix", "../../../modules/darwin/brew-local.nix"])
+    def test_homebrew_stops_when_the_lost_input_is_used_by_another_module(self, tmp_path: Path, module: str) -> None:
+        output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
+        (dir_a / module).parent.mkdir(exist_ok=True)
+        (dir_a / "homebrew-packages.nix").rename(dir_a / module)
+        config = dir_a / "configuration.nix"
+        config.write_text(config.read_text().replace("./homebrew-packages.nix", f"./{module}"))
+        (dir_a / _META).unlink()
+        before = _snapshot(output_dir)
+
+        with pytest.raises(GenerateError, match="hosta"):
+            generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
+
+        assert _snapshot(output_dir) == before
+
+    def test_an_unused_tap_still_leaves_the_flake_when_a_sidecar_is_missing(self, tmp_path: Path) -> None:
+        output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
+        generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
+        (dir_a / _META).unlink()
+
         generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
 
-    assert _snapshot(output_dir) == before
-
-
-def test_homebrew_stops_when_a_new_tap_url_only_mentions_the_lost_input(tmp_path: Path) -> None:
-    output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
-    generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
-    (dir_a / _META).unlink()
-    before = _snapshot(output_dir)
-    url = f"https://git.example.com/x/{tap_input_name('acme/tools', 'github:acme/homebrew-tools')}"
-    state = _brew_state(taps=["other/tap"], tap_urls={"other/tap": url}, formulae=_formulae("pyenv"))
-
-    with pytest.raises(GenerateError, match="hosta"):
-        generate_all(state, output_dir, "hostb", {"homebrew"})
-
-    assert _snapshot(output_dir) == before
-
-
-@pytest.mark.parametrize("module", ["brew-local.nix", "brew/local.nix", "../../../modules/darwin/brew-local.nix"])
-def test_homebrew_stops_when_the_lost_input_is_used_by_another_module(tmp_path: Path, module: str) -> None:
-    output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
-    generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hosta", {"homebrew"})
-    (dir_a / module).parent.mkdir(exist_ok=True)
-    (dir_a / "homebrew-packages.nix").rename(dir_a / module)
-    config = dir_a / "configuration.nix"
-    config.write_text(config.read_text().replace("./homebrew-packages.nix", f"./{module}"))
-    (dir_a / _META).unlink()
-    before = _snapshot(output_dir)
-
-    with pytest.raises(GenerateError, match="hosta"):
-        generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
-
-    assert _snapshot(output_dir) == before
-
-
-def test_an_unused_tap_still_leaves_the_flake_when_a_sidecar_is_missing(tmp_path: Path) -> None:
-    output_dir, [dir_a, _dir_b] = _repo(tmp_path, "hosta", "hostb")
-    generate_all(_brew_state(taps=["acme/tools"], formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
-    (dir_a / _META).unlink()
-
-    generate_all(_brew_state(formulae=_formulae("pyenv")), output_dir, "hostb", {"homebrew"})
-
-    assert "tap_acme_tools" not in _flake_inputs(output_dir)
+        assert "tap_acme_tools" not in _flake_inputs(output_dir)

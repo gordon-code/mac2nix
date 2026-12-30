@@ -19,7 +19,15 @@ import yaml
 
 from mac2nix.generators import Mac2NixError
 from mac2nix.generators._flake_blocks import META_FILENAME as _META_FILENAME
-from mac2nix.generators._flake_blocks import STATE_FILENAME, inner_span, refuse_symlinks, splice_block, write_atomic
+from mac2nix.generators._flake_blocks import (
+    STATE_FILENAME,
+    flake_hosts_block,
+    inner_span,
+    is_host_listed,
+    refuse_symlinks,
+    splice_block,
+    write_atomic,
+)
 from mac2nix.generators._nix_render import nix_string
 
 logger = logging.getLogger(__name__)
@@ -189,12 +197,12 @@ def _load_all_host_metadata(output_dir: Path) -> list[dict[str, Any]]:
     has a directory but no sidecar: regenerating without it would drop the host.
     """
     flake_content = (output_dir / "flake.nix").read_text()
-    start, end = inner_span(flake_content, "HOSTS")
-    hosts_block = re.sub(r"#[^\n]*", "", flake_content[start:end])
-    hosts_block = re.sub(r"/\*.*?\*/", "", hosts_block, flags=re.DOTALL)
+    try:
+        hosts_block = flake_hosts_block(flake_content)
+    except ValueError as exc:
+        raise ScaffoldError(str(exc)) from exc
     for host_dir in sorted((output_dir / "hosts" / "darwin").glob("*/")):
-        listed = re.search(rf"\bhostname\s*=\s*{re.escape(nix_string(host_dir.name))}", hosts_block) is not None
-        if listed and not (host_dir / _META_FILENAME).exists():
+        if is_host_listed(hosts_block, host_dir.name) and not (host_dir / _META_FILENAME).exists():
             msg = (
                 f"host {host_dir.name!r} is registered in flake.nix, but {host_dir / _META_FILENAME} is missing — "
                 "restore it (from git, say), or delete the host's directory if the host is gone"
@@ -253,7 +261,10 @@ def _regenerate_sops_yaml(output_dir: Path, metas: list[dict[str, Any]]) -> None
     ]
 
     sops_path = output_dir / ".sops.yaml"
-    sops_path.write_text(yaml.safe_dump({"creation_rules": creation_rules}, sort_keys=False))
+    try:
+        write_atomic(sops_path, yaml.safe_dump({"creation_rules": creation_rules}, sort_keys=False))
+    except ValueError as exc:
+        raise ScaffoldError(str(exc)) from exc
 
     _verify_sops_yaml(sops_path, metas)
 
@@ -312,6 +323,10 @@ def _create_host_secrets_file(output_dir: Path, hostname: str, age_key_path: Pat
     overwritten (FileExistsError).
     """
     secrets_path = output_dir / "secrets" / f"{hostname}.yaml"
+    try:
+        refuse_symlinks(output_dir / "secrets", secrets_path)
+    except ValueError as exc:
+        raise ScaffoldError(str(exc)) from exc
     env = {**os.environ, "SOPS_AGE_KEY_FILE": str(age_key_path)}
 
     _write_new_file(secrets_path, yaml.safe_dump({"_mac2nix_smoke_test": "placeholder"}), created)
@@ -322,7 +337,10 @@ def _create_host_secrets_file(output_dir: Path, hostname: str, age_key_path: Pat
         msg = f"sops decrypt round-trip for {secrets_path} did not return the expected smoke-test key"
         raise ScaffoldError(msg)
 
-    secrets_path.write_text(yaml.safe_dump({}))
+    try:
+        write_atomic(secrets_path, yaml.safe_dump({}))
+    except ValueError as exc:
+        raise ScaffoldError(str(exc)) from exc
     _run_sops(["sops", "--encrypt", "--in-place", str(secrets_path)], output_dir, env, "final empty-document encrypt")
 
 
@@ -380,7 +398,13 @@ def _check_framework(output_dir: Path) -> None:
         raise ScaffoldError(msg)
     try:
         inner_span(flake_content, "HOSTS")
-        refuse_symlinks(*(output_dir / name for name in _SHARED_FILES))
+        refuse_symlinks(
+            *(output_dir / name for name in _SHARED_FILES),
+            output_dir / "hosts",
+            output_dir / "hosts" / "darwin",
+            output_dir / "users",
+            output_dir / "secrets",
+        )
     except ValueError as exc:
         raise ScaffoldError(str(exc)) from exc
     _load_all_host_metadata(output_dir)

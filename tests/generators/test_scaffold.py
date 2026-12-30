@@ -11,7 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import ClassVar
 from unittest.mock import patch
@@ -250,13 +250,36 @@ class TestAddHostFiles:
         key_path.write_text("# public key: age1someone-elses\nmade-up key\n")
 
         with (
-            _redirect_age_keys(tmp_path / "age-keys"),
             patch("mac2nix.generators.scaffold.generate_age_key", return_value="age1hosta-fingerprint"),
             pytest.raises(ScaffoldError, match="not confirmed"),
         ):
             add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: False)
 
         assert key_path.read_text() == "# public key: age1someone-elses\nmade-up key\n"
+
+    def test_rollback_keeps_malformed_or_unreadable_age_key(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        key_path = tmp_path / "age-keys" / "alice" / "keys.txt"
+        key_path.parent.mkdir(parents=True)
+        key_path.write_text("not a valid age key file\n")
+
+        with (
+            patch("mac2nix.generators.scaffold.generate_age_key", return_value="age1hosta-fingerprint"),
+            pytest.raises(ScaffoldError, match="not confirmed"),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: False)
+
+        assert key_path.read_text() == "not a valid age key file\n"
+
+        with (
+            patch("mac2nix.generators.scaffold.generate_age_key", return_value="age1hosta-fingerprint"),
+            patch("mac2nix.generators.scaffold._parse_age_public_key", side_effect=OSError("unreadable")),
+            pytest.raises(ScaffoldError, match="not confirmed"),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: False)
+
+        assert key_path.read_text() == "not a valid age key file\n"
 
     def test_rollback_removes_the_age_key_this_call_made(self, tmp_path: Path) -> None:
         output_dir = tmp_path / "repo"
@@ -269,7 +292,6 @@ class TestAddHostFiles:
             return "age1hosta-fingerprint"
 
         with (
-            _redirect_age_keys(tmp_path / "age-keys"),
             patch("mac2nix.generators.scaffold.generate_age_key", side_effect=fake_keygen),
             pytest.raises(ScaffoldError, match="not confirmed"),
         ):
@@ -277,7 +299,16 @@ class TestAddHostFiles:
 
         assert not key_path.exists()
 
-    @pytest.mark.parametrize("assignment", ["hostname =", "hostname =\n     ", "hostname = # this Mac\n     "])
+    @pytest.mark.parametrize(
+        "assignment",
+        [
+            "hostname =",
+            "hostname =\n     ",
+            "hostname = # this Mac\n     ",
+            'note = "work #1"; hostname =',
+            "/* note #1 */ hostname =",
+        ],
+    )
     def test_a_registered_host_without_its_sidecar_stops_add_host(self, tmp_path: Path, assignment: str) -> None:
         output_dir = tmp_path / "repo"
         init_framework(output_dir)
@@ -295,6 +326,41 @@ class TestAddHostFiles:
             add_host(output_dir, "hostb", "bob", confirm_backup=lambda _: pytest.fail("a key was made"))
 
         assert _snapshot(output_dir) == before
+
+    @pytest.mark.parametrize(
+        "wrap",
+        [
+            lambda line: f"# {line}",
+            lambda line: f"/* {line} */",
+            lambda line: line.replace("hostname =", "my-hostname ="),
+        ],
+        ids=["line-comment", "block-comment", "hyphenated-attr"],
+    )
+    def test_commented_out_or_non_matching_host_entry_is_ignored(
+        self, tmp_path: Path, wrap: Callable[[str], str]
+    ) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        with _mocked_crypto("age1hosta-fingerprint"):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: True)
+        flake_path = output_dir / "flake.nix"
+        lines = flake_path.read_text().splitlines(keepends=True)
+        flake_path.write_text("".join(wrap(line) if '"hosta"' in line else line for line in lines))
+        (output_dir / "hosts" / "darwin" / "hosta" / ".mac2nix-meta.json").unlink()
+
+        with _mocked_crypto("age1hostb-fingerprint"):
+            add_host(output_dir, "hostb", "bob", confirm_backup=lambda _: True)
+
+        assert "hostb" in flake_path.read_text()
+
+    def test_load_all_host_metadata_converts_inner_span_value_error(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        flake_path = output_dir / "flake.nix"
+        flake_path.write_text(flake_path.read_text() + "# MAC2NIX:HOSTS:BEGIN\n")
+
+        with pytest.raises(ScaffoldError, match="exactly once"):
+            scaffold._load_all_host_metadata(output_dir)
 
     def test_a_host_whose_directory_was_deleted_is_still_unregistered(self, tmp_path: Path) -> None:
         output_dir = tmp_path / "repo"
@@ -326,6 +392,42 @@ class TestAddHostFiles:
             add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: pytest.fail("a key was made"))
 
         assert outside.read_text() == before
+
+    @pytest.mark.parametrize("dirname", ["hosts", "hosts/darwin", "users", "secrets"])
+    def test_a_symlinked_parent_directory_is_refused_before_a_key_is_made(self, tmp_path: Path, dirname: str) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        link = output_dir / dirname
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(outside)
+
+        with (
+            _mocked_crypto("age1hosta-fingerprint"),
+            pytest.raises(ScaffoldError, match="symlink"),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=lambda _: pytest.fail("a key was made"))
+
+        assert list(outside.iterdir()) == []
+
+    def test_sops_yaml_becoming_symlink_during_confirm_backup_is_refused(self, tmp_path: Path) -> None:
+        output_dir = tmp_path / "repo"
+        init_framework(output_dir)
+        outside = tmp_path / "outside.yaml"
+        outside.write_text("unrelated: true\n")
+
+        def swap_to_symlink(_fp: str) -> bool:
+            (output_dir / ".sops.yaml").symlink_to(outside)
+            return True
+
+        with (
+            _mocked_crypto("age1hosta-fingerprint"),
+            pytest.raises(ScaffoldError, match="symlink"),
+        ):
+            add_host(output_dir, "hosta", "alice", confirm_backup=swap_to_symlink)
+
+        assert outside.read_text() == "unrelated: true\n"
 
     def test_first_host_creates_files_with_placeholders_substituted(self, tmp_path: Path) -> None:
         output_dir = tmp_path / "repo"
@@ -500,6 +602,12 @@ class TestAddHostFiles:
     ) -> None:
         output_dir = tmp_path / "repo"
         init_framework(output_dir)
+        real_write_atomic = scaffold.write_atomic
+
+        def fail_on_flake_restore(path: Path, text: str) -> None:
+            if path.name == "flake.nix":
+                raise OSError("disk full")
+            real_write_atomic(path, text)
 
         with (
             patch("mac2nix.generators.scaffold.generate_age_key", return_value="age1hosta-fingerprint"),
@@ -507,7 +615,7 @@ class TestAddHostFiles:
                 "mac2nix.generators.scaffold._create_host_secrets_file",
                 side_effect=ScaffoldError("sops failed for testing"),
             ),
-            patch("mac2nix.generators.scaffold.write_atomic", side_effect=OSError("disk full")),
+            patch("mac2nix.generators.scaffold.write_atomic", side_effect=fail_on_flake_restore),
             caplog.at_level(logging.WARNING, logger="mac2nix.generators.scaffold"),
             pytest.raises(ScaffoldError, match="sops failed for testing"),
         ):
