@@ -33,10 +33,18 @@ STATE_FILENAME = ".mac2nix-state.json"
 # The names `tap_input_name()` makes.
 _TAP_INPUT = re.compile(r"\btap_[a-z0-9_-]+_[0-9a-f]{8}\b")
 # Declared input bindings in a comment-stripped TAPS block (not URL query/path segments).
-_DECLARED_TAP_INPUT = re.compile(rf'(?:^|[;\n])\s*"?({_TAP_INPUT.pattern})"?(?:\.[A-Za-z0-9_\'-]+)*\s*=')
+_DECLARED_TAP_INPUT = re.compile(
+    rf'(?:^|[;\n])\s*"?({_TAP_INPUT.pattern})"?(?:\s*\.\s*(?:[A-Za-z0-9_\'-]+|"[A-Za-z0-9_\'-]+"))*\s*='
+)
 # Nix tokens in code and in the two kinds of string. A string can hold code in `${ }`, which can hold
-# strings again, so `strip_nix_comments()` tracks the nesting.
-_NIX_CODE = re.compile(r"(?P<comment>/\*.*?\*/|#[^\n]*)|[A-Za-z_][A-Za-z0-9_'-]*|''|.", re.DOTALL)
+# strings again, so `strip_nix_comments()` tracks the nesting. Unquoted URIs match before comments/quotes
+# because `/*` and `''` are literal inside a Nix URI.
+_NIX_CODE = re.compile(
+    r"(?P<comment>/\*(?:.*?\*/|.*)|#[^\n]*)"
+    r"|[A-Za-z][A-Za-z0-9+.-]*:[A-Za-z0-9%/?:@&=+$,_.!~*'-]+"
+    r"|[A-Za-z_][A-Za-z0-9_'-]*|''|.",
+    re.DOTALL,
+)
 _NIX_STRINGS = {
     '"': re.compile(r'\\.|\$\{|\$[^{"\\]|.', re.DOTALL),
     "''": re.compile(r"'''|''\$|''\\.|''|\$\{|\$[^{']|.", re.DOTALL),
@@ -53,7 +61,8 @@ def strip_nix_comments(text: str) -> str:
     while pos < len(text):
         string = _NIX_STRINGS.get(nesting[-1]) if nesting else None
         match = (string or _NIX_CODE).match(text, pos)
-        assert match is not None  # noqa: S101 -- both end in `.`, which matches anything
+        if match is None:
+            break
         lexeme = match.group()
         pos = match.end()
         if string is not None:
@@ -201,6 +210,8 @@ def splice_block(output_dir: Path, name: str, inner: str, *, written_by: str, wa
     flake.nix is then unchanged.
     """
     flake_path = output_dir / "flake.nix"
+    state_path = output_dir / STATE_FILENAME
+    refuse_symlinks(flake_path, state_path)
     content = flake_path.read_text()
     start, end = inner_span(content, name)
 
@@ -209,16 +220,37 @@ def splice_block(output_dir: Path, name: str, inner: str, *, written_by: str, wa
     write_atomic(flake_path, content[:start] + inner + content[end:])
     state = _read_state(output_dir)
     state[f"flake_{name.lower()}_block_hash"] = hashlib.sha256(inner.encode()).hexdigest()
-    write_atomic(output_dir / STATE_FILENAME, json.dumps(state, indent=2))
+    write_atomic(state_path, json.dumps(state, indent=2))
+
+
+def _in_repo_target(path: Path, root: Path) -> Path | None:
+    """Return *path*'s resolved path if it stays within *root*, else None."""
+    resolved = path.resolve()
+    return resolved if resolved.is_relative_to(root) else None
+
+
+def _is_host_dir(path: Path, root: Path) -> bool:
+    """Whether *path* is a directory whose real path stays within *root*."""
+    return path.is_dir() and _in_repo_target(path, root) is not None
+
+
+def _has_in_repo_sidecar(host_dir: Path, root: Path) -> bool:
+    """Whether *host_dir* has a `.mac2nix-meta.json` whose real path stays within *root*."""
+    meta = host_dir / META_FILENAME
+    return meta.exists() and _in_repo_target(meta, root) is not None
 
 
 def _read_host_taps(output_dir: Path) -> set[tuple[str, str]]:
     """Return every (tap, ref) pin in every host's sidecar, each one validated.
 
+    Skips host directories or sidecars whose symlinks leave *output_dir*.
     Messages name the sidecar and the tap, never the stored value.
     """
+    root = output_dir.resolve()
     pins: set[tuple[str, str]] = set()
     for meta_path in sorted((output_dir / "hosts" / "darwin").glob(f"*/{META_FILENAME}")):
+        if not _is_host_dir(meta_path.parent, root) or _in_repo_target(meta_path, root) is None:
+            continue
         try:
             meta = json.loads(meta_path.read_text())
         except (OSError, ValueError):
@@ -238,6 +270,28 @@ def _read_host_taps(output_dir: Path) -> set[tuple[str, str]]:
                 raise ValueError(msg)
             pins.add((tap, ref))
     return pins
+
+
+def _scan_dir_nix_files(
+    directory: Path,
+    filenames: list[str],
+    root: Path,
+    skip: frozenset[Path],
+) -> list[Path]:
+    """Return in-repo resolved `.nix` files in *directory*, omitting regular files in *skip*."""
+    found: list[Path] = []
+    for name in filenames:
+        if not name.endswith(".nix"):
+            continue
+        path = directory / name
+        if not path.is_symlink() and path in skip:
+            continue
+        if not path.is_file():
+            continue
+        resolved = _in_repo_target(path, root)
+        if resolved is not None:
+            found.append(resolved)
+    return found
 
 
 def _iter_nix_files(output_dir: Path, *, skip: frozenset[Path] = frozenset()) -> list[Path]:
@@ -261,34 +315,17 @@ def _iter_nix_files(output_dir: Path, *, skip: frozenset[Path] = frozenset()) ->
             seen.add(directory)
             for name in dirnames:  # os.walk lists links to directories here, but does not enter them
                 entry = directory / name
-                if entry.is_symlink():
-                    target = entry.resolve()
-                    if target.is_relative_to(root):
-                        pending.append(target)
+                target = _in_repo_target(entry, root) if entry.is_symlink() else None
+                if target is not None and target not in seen:
+                    pending.append(target)
             dirnames[:] = [name for name in dirnames if name not in _WALK_PRUNE_DIRS]
-            for name in filenames:
-                path = directory / name
-                if not name.endswith(".nix"):
-                    continue
-                if not path.is_symlink() and path in skip:
-                    continue
-                if path.is_file():
-                    resolved = path.resolve()
-                    if resolved.is_relative_to(root):
-                        nix_files.add(resolved)
+            nix_files.update(_scan_dir_nix_files(directory, filenames, root, skip))
     return sorted(nix_files)
 
 
-def _is_host_dir(output_dir: Path, path: Path) -> bool:
-    """Whether *path* is a directory, or a symlink to one inside *output_dir*."""
-    if not path.is_dir():
-        return False
-    return not path.is_symlink() or path.resolve().is_relative_to(output_dir.resolve())
-
-
-def _is_host_missing_sidecar(path: Path, hosts_block: str | None) -> bool:
+def _is_host_missing_sidecar(path: Path, root: Path, hosts_block: str | None) -> bool:
     """Whether *path* under `hosts/darwin/` looks like a host that lost its sidecar."""
-    if (path / META_FILENAME).exists():
+    if _has_in_repo_sidecar(path, root):
         return False
     if hosts_block is not None and is_host_listed(hosts_block, path.name):
         return True
@@ -309,22 +346,21 @@ def _check_no_used_input_is_lost(output_dir: Path, kept: set[str]) -> None:
     if not lost:
         return
 
-    host_dirs = [
-        path for path in sorted((output_dir / "hosts" / "darwin").glob("*/")) if _is_host_dir(output_dir, path)
-    ]
+    root = output_dir.resolve()
+    host_dirs = [path for path in sorted((output_dir / "hosts" / "darwin").glob("*/")) if _is_host_dir(path, root)]
     try:
         hosts_block: str | None = flake_hosts_block(content)
     except ValueError:
         hosts_block = None
-    unknown = [path for path in host_dirs if _is_host_missing_sidecar(path, hosts_block)]
+    unknown = [path for path in host_dirs if _is_host_missing_sidecar(path, root, hosts_block)]
     if not unknown:
         return
 
     # The walk finds a linked host at its real path.
     known_generated = frozenset(
-        path.resolve() / "homebrew-packages.nix" for path in host_dirs if (path / META_FILENAME).exists()
+        path.resolve() / "homebrew-packages.nix" for path in host_dirs if _has_in_repo_sidecar(path, root)
     )
-    flake_path = output_dir.resolve() / "flake.nix"
+    flake_path = root / "flake.nix"
     for module in _iter_nix_files(output_dir, skip=known_generated):
         text = content[:start] + content[end:] if module == flake_path else module.read_text(errors="replace")
         module_text = strip_nix_comments(text)
@@ -354,6 +390,7 @@ def rebuild_taps_block(output_dir: Path) -> None:
     sidecar whose host may still use a tap, or markers that are missing, repeated
     or out of order.
     """
+    refuse_symlinks(output_dir / "flake.nix", output_dir / STATE_FILENAME)
     inputs = sorted((tap_input_name(tap, ref), ref) for tap, ref in _read_host_taps(output_dir))
     lines = "".join(f"    {name} = {{ url = {nix_string(ref)}; flake = false; }};\n" for name, ref in inputs)
     _check_no_used_input_is_lost(output_dir, {name for name, _ref in inputs})

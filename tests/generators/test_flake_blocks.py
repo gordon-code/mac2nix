@@ -18,6 +18,7 @@ from mac2nix._brew_taps import tap_input_name
 from mac2nix.generators import _flake_blocks
 from mac2nix.generators._flake_blocks import (
     META_FILENAME,
+    STATE_FILENAME,
     TAPS_META_KEY,
     has_taps_markers,
     rebuild_taps_block,
@@ -248,15 +249,19 @@ class TestMissingSidecar:
         rebuild_taps_block(output_dir)
         sidecar.unlink()
 
-    def test_dropping_a_still_used_input_raises_and_changes_nothing(self, output_dir: Path) -> None:
-        self._lose_sidecar(output_dir)
+    @staticmethod
+    def _assert_blocked(output_dir: Path, match: str = r"hosta.*\.mac2nix-meta\.json is missing") -> None:
         _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
         before = _snapshot(output_dir)
 
-        with pytest.raises(ValueError, match=r"hosta.*\.mac2nix-meta\.json is missing"):
+        with pytest.raises(ValueError, match=match):
             rebuild_taps_block(output_dir)
 
         assert _snapshot(output_dir) == before
+
+    def test_dropping_a_still_used_input_raises_and_changes_nothing(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        self._assert_blocked(output_dir)
 
     def test_an_input_another_host_still_pins_is_not_a_loss(self, output_dir: Path) -> None:
         self._lose_sidecar(output_dir)
@@ -355,13 +360,7 @@ class TestMissingSidecar:
         self._lose_sidecar(output_dir)
         darwin = output_dir / "hosts" / "darwin"
         (darwin / "hosta").rename(darwin / "result")
-        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
-        before = _snapshot(output_dir)
-
-        with pytest.raises(ValueError, match=r"result.*\.mac2nix-meta\.json is missing"):
-            rebuild_taps_block(output_dir)
-
-        assert _snapshot(output_dir) == before
+        self._assert_blocked(output_dir, match=r"result.*\.mac2nix-meta\.json is missing")
 
     def test_a_result_link_out_of_the_repo_is_skipped(self, output_dir: Path, tmp_path: Path) -> None:
         self._lose_sidecar(output_dir)
@@ -389,13 +388,7 @@ class TestMissingSidecar:
         self._lose_sidecar(output_dir)
         self._relocate(output_dir, "hosta", output_dir / "machines")
         (output_dir / "machines" / "hosta" / "loop").symlink_to(output_dir)
-        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
-        before = _snapshot(output_dir)
-
-        with pytest.raises(ValueError, match=r"hosta.*\.mac2nix-meta\.json is missing"):
-            rebuild_taps_block(output_dir)
-
-        assert _snapshot(output_dir) == before
+        self._assert_blocked(output_dir)
 
     @pytest.mark.parametrize("linked", ["host", "subdirectory", "file"])
     def test_a_module_linked_into_a_pruned_directory_is_protected(self, output_dir: Path, linked: str) -> None:
@@ -413,13 +406,7 @@ class TestMissingSidecar:
                 module.symlink_to(hidden / "taps.nix")
             else:
                 (host_dir / "modules").symlink_to(hidden)
-        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
-        before = _snapshot(output_dir)
-
-        with pytest.raises(ValueError, match=r"hosta.*\.mac2nix-meta\.json is missing"):
-            rebuild_taps_block(output_dir)
-
-        assert _snapshot(output_dir) == before
+        self._assert_blocked(output_dir)
 
     def test_a_link_to_flake_nix_does_not_count_the_taps_block_as_a_use(self, output_dir: Path) -> None:
         self._lose_sidecar(output_dir)
@@ -452,12 +439,7 @@ class TestMissingSidecar:
         hostb_mod = darwin / "hostb" / "homebrew-packages.nix"
         hosta_mod.rename(hostb_mod)
         hosta_mod.symlink_to(hostb_mod)
-        before = _snapshot(output_dir)
-
-        with pytest.raises(ValueError, match=r"hosta.*\.mac2nix-meta\.json is missing"):
-            rebuild_taps_block(output_dir)
-
-        assert _snapshot(output_dir) == before
+        self._assert_blocked(output_dir)
 
     def test_a_pruned_name_symlink_to_an_in_repo_directory_is_followed(self, output_dir: Path) -> None:
         self._lose_sidecar(output_dir)
@@ -467,13 +449,7 @@ class TestMissingSidecar:
         (host_dir / "configuration.nix").write_text("{ }\n")
         (host_dir / "homebrew-packages.nix").rename(hidden_target / "taps.nix")
         (host_dir / ".direnv").symlink_to(hidden_target)
-        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
-        before = _snapshot(output_dir)
-
-        with pytest.raises(ValueError, match=r"hosta.*\.mac2nix-meta\.json is missing"):
-            rebuild_taps_block(output_dir)
-
-        assert _snapshot(output_dir) == before
+        self._assert_blocked(output_dir)
 
     def test_a_host_behind_a_link_out_of_the_repo_is_skipped(self, output_dir: Path, tmp_path: Path) -> None:
         self._lose_sidecar(output_dir)
@@ -485,6 +461,26 @@ class TestMissingSidecar:
         rebuild_taps_block(output_dir)
 
         assert name not in _block(output_dir)
+
+    def test_a_sidecar_behind_a_link_out_of_the_repo_is_not_read(self, output_dir: Path, tmp_path: Path) -> None:
+        external = tmp_path / "elsewhere"
+        external.mkdir()
+        (external / META_FILENAME).write_text(json.dumps(_taps_of("ext", {"acme/tools": _DEFAULT_REF})))
+        darwin = output_dir / "hosts" / "darwin"
+        darwin.mkdir(parents=True, exist_ok=True)
+        (darwin / "ext").symlink_to(external)
+
+        rebuild_taps_block(output_dir)
+
+        assert tap_input_name("acme/tools", _DEFAULT_REF) not in _block(output_dir)
+
+    def test_an_out_of_repo_sidecar_symlink_still_protects_host_taps(self, output_dir: Path, tmp_path: Path) -> None:
+        self._lose_sidecar(output_dir)
+        external = tmp_path / "elsewhere" / META_FILENAME
+        external.parent.mkdir()
+        external.write_text(json.dumps(_taps_of("hosta", {"acme/tools": _DEFAULT_REF})))
+        (output_dir / "hosts" / "darwin" / "hosta" / META_FILENAME).symlink_to(external)
+        self._assert_blocked(output_dir)
 
     @pytest.mark.parametrize(
         ("prefix", "protected"),
@@ -500,16 +496,57 @@ class TestMissingSidecar:
         text = flake.read_text()
         assert anchor in text
         flake.write_text(text.replace(anchor, f"      {prefix}myTap = inputs.{name};\n{anchor}"))
-        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
-        before = _snapshot(output_dir)
 
         if protected:
-            with pytest.raises(ValueError, match=r"flake\.nix still uses.*hosta.*is missing"):
-                rebuild_taps_block(output_dir)
-            assert _snapshot(output_dir) == before
+            self._assert_blocked(output_dir, match=r"flake\.nix still uses.*hosta.*is missing")
         else:
+            _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
             rebuild_taps_block(output_dir)
             assert name not in _block(output_dir)
+
+    @pytest.mark.parametrize(
+        "decl",
+        [
+            '    {name}."url" = "{ref}";\n',
+            '    {name} . url = "{ref}";\n',
+            '    {name} /* c */ .url = "{ref}";\n',
+        ],
+        ids=["quoted-subattr", "spaced-dot", "commented-dot"],
+    )
+    def test_dotted_tap_declarations_with_spaces_comments_or_quotes_are_protected(
+        self, output_dir: Path, decl: str
+    ) -> None:
+        self._lose_sidecar(output_dir)
+        name = tap_input_name("acme/tools", _DEFAULT_REF)
+        flake = output_dir / "flake.nix"
+        old = f'    {name} = {{ url = "{_DEFAULT_REF}"; flake = false; }};\n'
+        text = flake.read_text()
+        assert old in text
+        flake.write_text(text.replace(old, decl.format(name=name, ref=_DEFAULT_REF)))
+        self._assert_blocked(output_dir)
+
+    def test_symlinked_state_file_refuses_without_modifying_flake_nix(self, output_dir: Path, tmp_path: Path) -> None:
+        _write_sidecar(output_dir, "hosta", _taps_of("hosta", {"acme/tools": _DEFAULT_REF}))
+        external = tmp_path / "external-state.json"
+        external.write_text("{}")
+        (output_dir / STATE_FILENAME).symlink_to(external)
+        before_flake = (output_dir / "flake.nix").read_text()
+
+        with pytest.raises(ValueError, match=r"\.mac2nix-state\.json is a symlink"):
+            rebuild_taps_block(output_dir)
+
+        assert (output_dir / "flake.nix").read_text() == before_flake
+        assert external.read_text() == "{}"
+
+    def test_in_repo_symlinked_flake_nix_refuses_with_symlink_error(self, output_dir: Path) -> None:
+        self._lose_sidecar(output_dir)
+        real_flake = output_dir / "real-flake.nix"
+        (output_dir / "flake.nix").rename(real_flake)
+        (output_dir / "flake.nix").symlink_to(real_flake)
+        _write_sidecar(output_dir, "hostb", _taps_of("hostb", {}))
+
+        with pytest.raises(ValueError, match=r"flake\.nix is a symlink"):
+            rebuild_taps_block(output_dir)
 
 
 class TestStripNixComments:
@@ -530,6 +567,8 @@ class TestStripNixComments:
             r"'' ''\n # ''",
             "x'' + \"#\"",
             '{ a = { }; } // { b = "#"; }',
+            "https://example.com/*wild",
+            "https://example.com/''bar",
         ],
     )
     def test_only_the_comment_after_the_code_is_removed(self, code: str) -> None:
@@ -537,6 +576,9 @@ class TestStripNixComments:
 
     def test_a_comment_inside_an_interpolation_is_removed(self) -> None:
         assert strip_nix_comments('"${/* " } */ x # "}\n}#"') == '"${  x  \n}#"'
+
+    def test_unclosed_block_comments_do_not_backtrack_quadratically(self) -> None:
+        assert strip_nix_comments("a " + "/* " * 5000) == "a  "
 
 
 class TestHandEditWarning:
