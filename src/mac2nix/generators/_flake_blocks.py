@@ -34,20 +34,41 @@ STATE_FILENAME = ".mac2nix-state.json"
 _TAP_INPUT = re.compile(r"\btap_[a-z0-9_-]+_[0-9a-f]{8}\b")
 # Declared input bindings in a comment-stripped TAPS block (not URL query/path segments).
 _DECLARED_TAP_INPUT = re.compile(rf'(?:^|[;\n])\s*"?({_TAP_INPUT.pattern})"?(?:\.[A-Za-z0-9_\'-]+)*\s*=')
-# Single-pass Nix string/comment scanner so `#` inside strings or `/* ... */` is never misparsed.
-_NIX_TOKEN = re.compile(
-    r'"(?:\\.|[^"\\])*"'
-    r"|''(?:'''|''\$|''\\.|[^']|'(?!'))*''"
-    r"|/\*.*?\*/"
-    r"|#[^\n]*",
-    re.DOTALL,
-)
-_WALK_PRUNE_DIRS = frozenset({".git", ".direnv", ".venv", "node_modules", "result"})
+# Nix tokens in code and in the two kinds of string. A string can hold code in `${ }`, which can hold
+# strings again, so `strip_nix_comments()` tracks the nesting.
+_NIX_CODE = re.compile(r"(?P<comment>/\*.*?\*/|#[^\n]*)|[A-Za-z_][A-Za-z0-9_'-]*|''|.", re.DOTALL)
+_NIX_STRINGS = {
+    '"': re.compile(r'\\.|\$\{|\$[^{"\\]|.', re.DOTALL),
+    "''": re.compile(r"'''|''\$|''\\.|''|\$\{|\$[^{']|.", re.DOTALL),
+}
+# Not `result`: Nix's build output is a symlink out of the repo, which the walk skips, but a host can have that name.
+_WALK_PRUNE_DIRS = frozenset({".git", ".direnv", ".venv", "node_modules"})
 
 
 def strip_nix_comments(text: str) -> str:
-    """Remove Nix `#` and `/* ... */` comments while preserving string literals."""
-    return _NIX_TOKEN.sub(lambda m: " " if m.group(0).startswith(("#", "/*")) else m.group(0), text)
+    """Replace each Nix `#` or `/* ... */` comment with a space, leaving string literals alone."""
+    out: list[str] = []
+    nesting: list[str] = []  # what is open: `{`, or a string's delimiter
+    pos = 0
+    while pos < len(text):
+        string = _NIX_STRINGS.get(nesting[-1]) if nesting else None
+        match = (string or _NIX_CODE).match(text, pos)
+        assert match is not None  # noqa: S101 -- both end in `.`, which matches anything
+        lexeme = match.group()
+        pos = match.end()
+        if string is not None:
+            if lexeme == nesting[-1]:
+                nesting.pop()
+            elif lexeme == "${":
+                nesting.append("{")
+        elif match["comment"]:
+            lexeme = " "
+        elif lexeme in ("{", *_NIX_STRINGS):
+            nesting.append(lexeme)
+        elif lexeme == "}" and nesting:
+            nesting.pop()
+        out.append(lexeme)
+    return "".join(out)
 
 
 def flake_hosts_block(flake_content: str) -> str:
@@ -57,8 +78,8 @@ def flake_hosts_block(flake_content: str) -> str:
 
 
 def is_host_listed(hosts_block: str, hostname: str) -> bool:
-    """Return whether *hostname* appears as a `hostname = ...` binding in a comment-stripped HOSTS block."""
-    pattern = rf"(?<![A-Za-z0-9_'-])hostname\s*=\s*{re.escape(nix_string(hostname))}"
+    """Return whether a comment-stripped HOSTS block binds `hostname` (or `"hostname"`) to *hostname*."""
+    pattern = rf"(?:(?<![A-Za-z0-9_'-])hostname|\"hostname\")\s*=\s*{re.escape(nix_string(hostname))}"
     return re.search(pattern, hosts_block) is not None
 
 
@@ -219,19 +240,50 @@ def _read_host_taps(output_dir: Path) -> set[tuple[str, str]]:
     return pins
 
 
-def _iter_nix_files(output_dir: Path) -> list[Path]:
-    """Return regular (non-symlink) `.nix` files under *output_dir*, pruning VCS and cache dirs."""
-    nix_files: list[Path] = []
-    for root, dirnames, filenames in os.walk(output_dir, followlinks=False):
-        root_path = Path(root)
-        dirnames[:] = sorted(d for d in dirnames if d not in _WALK_PRUNE_DIRS and not (root_path / d).is_symlink())
-        for name in sorted(filenames):
-            if not name.endswith(".nix"):
+def _iter_nix_files(output_dir: Path, *, skip: frozenset[Path] = frozenset()) -> list[Path]:
+    """Return the `.nix` files under *output_dir*, each once at its real path, pruning VCS and cache dirs.
+
+    Symlinks are followed only to targets inside *output_dir*. One can lead into a
+    pruned directory: a module there is in use, unlike the rest of that directory.
+    Regular files in *skip* are omitted, though a symlink pointing to one is still
+    followed so another host's link to a regenerated module is not missed.
+    """
+    root = output_dir.resolve()
+    nix_files: set[Path] = set()
+    seen: set[Path] = set()
+    pending = [root]
+    while pending:
+        for dirpath, dirnames, filenames in os.walk(pending.pop()):
+            directory = Path(dirpath)
+            if directory in seen:
+                dirnames.clear()
                 continue
-            path = root_path / name
-            if not path.is_symlink() and path.is_file():
-                nix_files.append(path)
-    return nix_files
+            seen.add(directory)
+            for name in dirnames:  # os.walk lists links to directories here, but does not enter them
+                entry = directory / name
+                if entry.is_symlink():
+                    target = entry.resolve()
+                    if target.is_relative_to(root):
+                        pending.append(target)
+            dirnames[:] = [name for name in dirnames if name not in _WALK_PRUNE_DIRS]
+            for name in filenames:
+                path = directory / name
+                if not name.endswith(".nix"):
+                    continue
+                if not path.is_symlink() and path in skip:
+                    continue
+                if path.is_file():
+                    resolved = path.resolve()
+                    if resolved.is_relative_to(root):
+                        nix_files.add(resolved)
+    return sorted(nix_files)
+
+
+def _is_host_dir(output_dir: Path, path: Path) -> bool:
+    """Whether *path* is a directory, or a symlink to one inside *output_dir*."""
+    if not path.is_dir():
+        return False
+    return not path.is_symlink() or path.resolve().is_relative_to(output_dir.resolve())
 
 
 def _is_host_missing_sidecar(path: Path, hosts_block: str | None) -> bool:
@@ -247,7 +299,8 @@ def _check_no_used_input_is_lost(output_dir: Path, kept: set[str]) -> None:
     """Raise ValueError if an input not in *kept* would go while a host without a sidecar may still use it.
 
     Such a host's pins are unknown, and it can import any module in the repo. So every
-    module counts, except those of the hosts that have a sidecar.
+    module counts, except the generated ones of the hosts that have a sidecar. So does
+    flake.nix outside its TAPS block.
     """
     content = (output_dir / "flake.nix").read_text()
     start, end = inner_span(content, "TAPS")
@@ -257,7 +310,7 @@ def _check_no_used_input_is_lost(output_dir: Path, kept: set[str]) -> None:
         return
 
     host_dirs = [
-        path for path in sorted((output_dir / "hosts" / "darwin").glob("*/")) if not path.is_symlink() and path.is_dir()
+        path for path in sorted((output_dir / "hosts" / "darwin").glob("*/")) if _is_host_dir(output_dir, path)
     ]
     try:
         hosts_block: str | None = flake_hosts_block(content)
@@ -267,11 +320,14 @@ def _check_no_used_input_is_lost(output_dir: Path, kept: set[str]) -> None:
     if not unknown:
         return
 
-    known_generated = {path / "homebrew-packages.nix" for path in host_dirs if (path / META_FILENAME).exists()}
-    for module in _iter_nix_files(output_dir):
-        if module == output_dir / "flake.nix" or module in known_generated:
-            continue
-        module_text = strip_nix_comments(module.read_text(errors="replace"))
+    # The walk finds a linked host at its real path.
+    known_generated = frozenset(
+        path.resolve() / "homebrew-packages.nix" for path in host_dirs if (path / META_FILENAME).exists()
+    )
+    flake_path = output_dir.resolve() / "flake.nix"
+    for module in _iter_nix_files(output_dir, skip=known_generated):
+        text = content[:start] + content[end:] if module == flake_path else module.read_text(errors="replace")
+        module_text = strip_nix_comments(text)
         if not lost.isdisjoint(_TAP_INPUT.findall(module_text)):
             missing = ", ".join(str(path / META_FILENAME) for path in unknown)
             if len(unknown) == 1:
