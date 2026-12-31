@@ -309,6 +309,9 @@ class TestAddHostFiles:
             "hostname = # this Mac\n     ",
             'note = "work #1"; hostname =',
             "/* note #1 */ hostname =",
+            '"hostname" =',
+            '"hostname"=',
+            'note = "${"#"}"; "hostname" =',
         ],
     )
     def test_a_registered_host_without_its_sidecar_stops_add_host(self, tmp_path: Path, assignment: str) -> None:
